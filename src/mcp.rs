@@ -163,6 +163,14 @@ pub async fn handle(State(c): State<Ctx>, headers: HeaderMap, body: Bytes) -> Re
         )
             .into_response();
     };
+    if !c
+        .store
+        .rate_ok(&agent, crate::AGENT_RPM)
+        .await
+        .unwrap_or(true)
+    {
+        return crate::too_many(&agent);
+    }
     let msg: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(_) => {

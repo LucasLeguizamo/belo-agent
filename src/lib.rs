@@ -130,7 +130,23 @@ fn panel_gate(c: &Ctx, h: &HeaderMap) -> Result<(), (StatusCode, &'static str)> 
     }
 }
 
+/// Pedidos por minuto: panel (refresca cada 3 s) y cada agente MCP.
+pub const PANEL_RPM: u64 = 120;
+pub const AGENT_RPM: u64 = 60;
+
+pub fn too_many(who: &str) -> Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [(header::RETRY_AFTER, "60")],
+        Json(json!({"error": format!("Demasiados pedidos de {who}: esperá un minuto y probá de nuevo")})),
+    )
+        .into_response()
+}
+
 async fn panel_auth(State(c): State<Ctx>, req: Request, next: Next) -> Response {
+    if !c.store.rate_ok("panel", PANEL_RPM).await.unwrap_or(true) {
+        return too_many("el panel");
+    }
     match panel_gate(&c, req.headers()) {
         Ok(()) if !c.money_ready() => (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -572,6 +588,22 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert(header::AUTHORIZATION, "Bearer tok2".parse().unwrap());
         assert_eq!(mcp::authenticate(&c, &h).as_deref(), Some("Claude Desktop"));
+    }
+
+    #[tokio::test]
+    async fn rate_limited_with_429() {
+        let c = ctx(None, false);
+        for _ in 0..AGENT_RPM {
+            let (code, _, _) = send(&c, "POST", "/mcp", Some("tok1"), rpc("ping", json!({}))).await;
+            assert_eq!(code, StatusCode::OK);
+        }
+        let (code, h, v) = send(&c, "POST", "/mcp", Some("tok1"), rpc("ping", json!({}))).await;
+        assert_eq!(code, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(h[header::RETRY_AFTER], "60");
+        assert!(v["error"].as_str().unwrap().contains("Grok"));
+        // otro agente no se ve afectado
+        let (code, _, _) = send(&c, "POST", "/mcp", Some("tok2"), rpc("ping", json!({}))).await;
+        assert_eq!(code, StatusCode::OK);
     }
 
     #[tokio::test]

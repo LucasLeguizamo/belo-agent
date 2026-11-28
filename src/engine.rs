@@ -9,6 +9,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 pub const PANEL_AGENT: &str = "Claude (panel)";
+/// Topes para que el estado (un solo valor en Upstash, ~1 MB) no crezca sin límite.
+pub const MAX_CLOSED: usize = 100;
+pub const MAX_LOG: usize = 200;
+
+/// Propuestas abiertas (pendientes + esperando belo) que puede tener un mismo agente.
+pub fn max_open_per_agent() -> usize {
+    std::env::var("MAX_OPEN_PER_AGENT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(3)
+}
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
 #[serde(rename_all = "snake_case")]
@@ -132,6 +144,23 @@ impl AppState {
             agent: agent.into(),
             text,
         });
+    }
+
+    /// Se queda con las propuestas abiertas, las últimas MAX_CLOSED cerradas y las últimas MAX_LOG entradas.
+    /// Se llama antes de guardar, nunca en medio de una operación (cambia índices).
+    pub fn prune(&mut self) {
+        let open = |p: &Proposal| matches!(p.status, Status::PendingHuman | Status::AwaitingBelo);
+        let closed = self.proposals.iter().filter(|p| !open(p)).count();
+        let mut drop = closed.saturating_sub(MAX_CLOSED);
+        self.proposals.retain(|p| {
+            if drop > 0 && !open(p) {
+                drop -= 1;
+                return false;
+            }
+            true
+        });
+        let extra = self.log.len().saturating_sub(MAX_LOG);
+        self.log.drain(..extra);
     }
 
     /// (pendientes + esperando belo, solo esperando belo), sin contar `except`.
@@ -261,6 +290,20 @@ impl AppState {
             return format!(
                 "YA EXISTE la propuesta {} idéntica en estado {:?}: no se creó otra. Consultá su estado.",
                 d.id, d.status
+            );
+        }
+        let open = self
+            .proposals
+            .iter()
+            .filter(|p| {
+                p.agent == agent && matches!(p.status, Status::PendingHuman | Status::AwaitingBelo)
+            })
+            .count();
+        let cap = max_open_per_agent();
+        if open >= cap {
+            return format!(
+                "LÍMITE: ya tenés {open} propuestas abiertas (máximo {cap}). No se creó otra. \
+                 Esperá a que la persona apruebe, rechace o deje vencer alguna (15 min) y consultá con estado_compra."
             );
         }
         self.next_id += 1;
@@ -621,11 +664,11 @@ mod tests {
         for n in 0..3 {
             s.submit("a", priced_tt(3_000, n), "x".into()); // 9.000 esperando belo, spent = 0
         }
-        s.submit("a", priced_tt(2_000, 9), "x".into()); // 11.000 > 10.000
+        s.submit("b", priced_tt(2_000, 9), "x".into()); // 11.000 > 10.000
         assert_eq!(s.proposals[3].status, Status::PendingHuman);
         assert!(s.proposals[3].why_approval.contains("presupuesto"));
         // lo pendiente también cuenta
-        s.submit("a", priced_tt(500, 8), "x".into());
+        s.submit("b", priced_tt(500, 8), "x".into());
         assert_eq!(s.proposals[4].status, Status::PendingHuman);
     }
 
@@ -652,6 +695,39 @@ mod tests {
         assert_eq!(s.proposals.len(), 1);
         s.submit("Otro", priced(2_000), "x".into()); // otro agente: propuesta propia
         assert_eq!(s.proposals.len(), 2);
+    }
+
+    #[test]
+    fn open_proposals_are_capped_per_agent() {
+        let mut s = state();
+        for n in 0..3 {
+            s.submit("Grok", priced_tt(5_000, n), "x".into()); // pendientes
+        }
+        let r = s.submit("Grok", priced_tt(5_000, 9), "x".into());
+        assert!(r.starts_with("LÍMITE"), "{r}");
+        assert_eq!(s.proposals.len(), 3);
+        s.submit("Otro", priced_tt(5_000, 9), "x".into()); // el tope es por agente
+        assert_eq!(s.proposals.len(), 4);
+        s.reject(1).unwrap(); // al cerrar una, libera lugar
+        assert!(!s
+            .submit("Grok", priced_tt(5_000, 9), "x".into())
+            .starts_with("LÍMITE"));
+    }
+
+    #[test]
+    fn state_stays_bounded() {
+        let mut s = state();
+        for n in 0..1_000 {
+            s.submit(&format!("a{n}"), priced(0), "x".repeat(300)); // rechazadas
+            s.prune();
+        }
+        s.submit("vivo", priced(5_000), "x".into()); // abierta: nunca se poda
+        s.prune();
+        assert_eq!(s.proposals.len(), MAX_CLOSED + 1);
+        assert!(s.log.len() <= MAX_LOG);
+        assert!(s.proposals.iter().any(|p| p.agent == "vivo"));
+        assert_eq!(s.proposals[0].id, 901); // se fueron las más viejas
+        assert!(serde_json::to_string(&s).unwrap().len() < 300_000);
     }
 
     #[test]
