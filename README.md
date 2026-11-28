@@ -32,7 +32,7 @@ El precio **nunca sale del modelo**: el servidor lo vuelve a leer de FreeTicket 
 
 Con `BELO_MODE=sim` (default) no se mueve plata de verdad.
 
-Skills para agentes con terminal: [`presupuesto-freelance`](.claude/skills/presupuesto-freelance/SKILL.md) (reparto de lo cobrado y saldo de entretenimiento) y [`salidas-freeticket`](.claude/skills/salidas-freeticket/SKILL.md) (comprar entradas con ese saldo).
+Skills de asesoría: [`perfil-cliente`](.claude/skills/perfil-cliente/SKILL.md) (ficha del freelancer con sus datos de belo), [`presupuesto-freelance`](.claude/skills/presupuesto-freelance/SKILL.md) (reparto de lo cobrado y saldo de entretenimiento), [`plan-ahorro-belo`](.claude/skills/plan-ahorro-belo/SKILL.md) (ahorro e inversión dentro de belo) y [`salidas-freeticket`](.claude/skills/salidas-freeticket/SKILL.md) (comprar entradas con ese saldo). Los agentes sin terminal (Grok, Instinct) las leen con la herramienta MCP `ver_guia` o en `/guias/<tema>.md`; el índice para agentes está en `/llms.txt`.
 
 Hoy la aprobación humana es un botón en nuestro panel. Con Belo real, la persona confirmaría además en Belo con un código por correo: eso todavía no está implementado.
 

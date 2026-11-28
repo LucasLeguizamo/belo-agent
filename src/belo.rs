@@ -260,7 +260,14 @@ impl<A: BeloApi> BeloWallet<A> {
                 return Ok(b);
             }
         }
-        let from = iso_utc(now().saturating_sub(30 * 86_400));
+        let total = self.income_since(30).await?;
+        *self.income_cache.lock().unwrap() = Some((total, now()));
+        Ok(total)
+    }
+
+    /// Cobros de los últimos `days` días en la moneda configurada, en centavos.
+    pub async fn income_since(&self, days: u64) -> Result<i64, WalletError> {
+        let from = iso_utc(now().saturating_sub(days * 86_400));
         let mut total = 0i64;
         // ponytail: hasta 500 movimientos en 30 días; paginar sin tope si alguien los supera.
         for page in 1..=5 {
@@ -278,8 +285,35 @@ impl<A: BeloApi> BeloWallet<A> {
                 break;
             }
         }
-        *self.income_cache.lock().unwrap() = Some((total, now()));
         Ok(total)
+    }
+
+    /// Foto de solo lectura para perfilar a la persona: saldos con rendimiento, alcancías y cobros
+    /// de 30 y 90 días. Las alcancías necesitan `vaults:read`; sin ese permiso vienen en null.
+    pub async fn finances(&self) -> Result<Value, WalletError> {
+        let bal = self.api.call("belo_get_balances", json!({})).await?;
+        let balances: Vec<Value> = bal["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|c| {
+                json!({"moneda": c["currencyCode"], "disponible": c["available"],
+                            "rendimiento": c["yield"], "ganado": c["earned"]})
+            })
+            .collect();
+        let vaults = self
+            .api
+            .call("belo_list_vaults", json!({}))
+            .await
+            .ok()
+            .map(|v| data(&v).clone());
+        Ok(json!({
+            "saldos": balances,
+            "alcancias": vaults,
+            "moneda_cobros": self.currency,
+            "cobrado_30d": cents_to_dec(self.income_30d().await?),
+            "cobrado_90d": cents_to_dec(self.income_since(90).await?),
+        }))
     }
 
     pub async fn balance(&self) -> Result<i64, WalletError> {
@@ -427,6 +461,23 @@ impl AnyWallet {
             AnyWallet::Belo(w) => w.income_30d().await,
             #[cfg(test)]
             AnyWallet::Fake(w) => w.income_30d().await,
+        }
+    }
+
+    /// Para `ver_finanzas`. En simulado solo hay el saldo y el ingreso de prueba.
+    pub async fn finances(&self, st: &Store) -> Result<Value, WalletError> {
+        match self {
+            AnyWallet::Sim => Ok(json!({
+                "modo": "simulado",
+                "saldos": [{"moneda": "USDC", "disponible": cents_to_dec(self.balance(st).await?)}],
+                "alcancias": null,
+                "moneda_cobros": "USDC",
+                "cobrado_30d": cents_to_dec(self.income_30d().await?),
+                "cobrado_90d": null,
+            })),
+            AnyWallet::Belo(w) => w.finances().await,
+            #[cfg(test)]
+            AnyWallet::Fake(w) => w.finances().await,
         }
     }
 
@@ -692,6 +743,11 @@ mod tests {
         // 400 depósito + 100.50 transferencia recibida; la enviada y el pendiente no cuentan.
         let w = BeloWallet::new(FakeBelo::with_usdc("10.00"), "USDC", "belotag");
         assert_eq!(w.income_30d().await.unwrap(), 50_050);
+        // ver_finanzas: saldos como string, cobros de 30 y 90 días, alcancías null sin permiso.
+        let f = w.finances().await.unwrap();
+        assert_eq!(f["saldos"][1]["disponible"], "10.00");
+        assert_eq!(f["cobrado_30d"], "500.50");
+        assert!(f["cobrado_90d"].is_string() && f["alcancias"].is_null());
     }
 
     #[test]

@@ -1,11 +1,25 @@
-# Conectar un agente externo (Grok, Claude, cualquier cliente MCP)
+# Conectar un agente externo (Grok, Instinct, Claude, cualquier cliente MCP)
 
 belo-agent es una capa de reglas entre un agente y belo. El agente externo se conecta por MCP y **solo puede proponer y consultar**. Aprobar, rechazar, confirmar, cambiar reglas y pausar son del humano, en el panel.
 
 - URL: `https://<tu-proyecto>.vercel.app/mcp` (local: `http://localhost:8787/mcp`)
 - Transporte: Streamable HTTP, sin estado, respuestas JSON (sin SSE). `GET /mcp` da 405.
 - Autenticación: `Authorization: Bearer <token>`. Los tokens se definen en el servidor con `AGENT_TOKENS="Grok:<token>,Claude Desktop:<token>"` (24+ caracteres cada uno, únicos). El nombre queda registrado como autor de cada propuesta en el panel.
-- Herramientas: `ver_reglas`, `buscar_eventos {q?, city?}`, `ver_disponibilidad {slug}`, `proponer_compra {slug, ticket_type_id, qty, reason}`, `estado_compra {id}`.
+- Herramientas:
+  - Finanzas (solo lectura): `ver_finanzas` (saldos con rendimiento, alcancías, cobrado en 30 y 90 días) y `ver_guia {tema}`, que devuelve la skill a seguir: `perfil-cliente`, `presupuesto-freelance`, `plan-ahorro-belo` o `salidas-freeticket`.
+  - Salidas: `ver_reglas`, `buscar_eventos {q?, city?}`, `ver_disponibilidad {slug}`, `proponer_compra {slug, ticket_type_id, qty, reason}`, `estado_compra {id}`.
+- Para agentes que leen la web: `GET /llms.txt` (índice) y `GET /guias/<tema>.md` (cada skill en markdown, sin token).
+
+## Flujo de asesoría (Grok bot, Instinct)
+
+Estos bots tienen memoria propia: belo-agent no guarda el perfil, lo guarda el bot.
+
+1. `ver_guia {tema: "perfil-cliente"}` → `ver_finanzas` → 6 preguntas → ficha `PERFIL BELO` que el bot guarda.
+2. `ver_guia {tema: "presupuesto-freelance"}` → reparto de lo cobrado y % de entretenimiento (la persona lo guarda en el panel).
+3. `ver_guia {tema: "plan-ahorro-belo"}` → plan de 3 a 5 pasos con montos y fechas. Lo ejecuta la persona en belo; el agente no mueve plata.
+4. A los 30 días o con un cobro grande: `ver_finanzas` otra vez y comparar con el plan.
+
+Las alcancías necesitan el permiso `vaults:read` en belo. Si conectaste belo antes de este cambio, volvé a conectarlo desde el panel para que aparezcan; mientras tanto vienen en `null`.
 
 Generá un token largo por agente (`openssl rand -hex 24`) y revocalo sacándolo de `AGENT_TOKENS`.
 
@@ -28,6 +42,10 @@ Sin token o con uno desconocido responde 401 con `WWW-Authenticate: Bearer`.
 
 - **grok.com**: conector personalizado con la URL de arriba y el token como bearer, si el conector lo permite.
 - **API de xAI**: herramienta MCP remota con `server_url` (la URL de arriba) y el token en `authorization`. Detalle en <https://docs.x.ai/developers/tools/remote-mcp>.
+
+## Instinct
+
+Cualquier bot con cliente MCP remoto: URL `/mcp` y el token como `Authorization: Bearer`. Si solo acepta un prompt de sistema y herramientas HTTP, que lea `/llms.txt` y las guías en `/guias/<tema>.md`.
 
 ## Claude
 

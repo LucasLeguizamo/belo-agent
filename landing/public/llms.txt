@@ -1,0 +1,20 @@
+# belo-agent
+
+> Capa de reglas entre un agente de IA (Grok, Instinct, Claude) y la cuenta de belo de un freelancer. Perfila al cliente con sus cobros reales, arma presupuesto y plan de ahorro con lo que belo ofrece (dólares digitales con rendimiento, alcancías, conversión de pesos con aprobación) y compra entradas de FreeTicket dentro de reglas que fija la persona. El agente solo lee y propone: mover plata lo aprueba la persona en belo.
+
+## Conectarse
+
+- MCP (Streamable HTTP, JSON): `POST <url del servidor>/mcp` con `Authorization: Bearer <token de agente>`. El servidor publica su propio índice en `/llms.txt`.
+- Herramientas: ver_finanzas, ver_guia, ver_reglas, buscar_eventos, ver_disponibilidad, proponer_compra, estado_compra.
+- [Cómo conectar Grok, Instinct o Claude](https://github.com/LucasLeguizamo/belo-agent/blob/main/docs/conectar-agentes.md)
+
+## Guías (skills)
+
+- [perfil-cliente](https://raw.githubusercontent.com/LucasLeguizamo/belo-agent/main/.claude/skills/perfil-cliente/SKILL.md): perfila al freelancer con datos de belo y 6 preguntas; devuelve una ficha para guardar en memoria.
+- [presupuesto-freelance](https://raw.githubusercontent.com/LucasLeguizamo/belo-agent/main/.claude/skills/presupuesto-freelance/SKILL.md): reparte lo cobrado (impuestos, fijos, emergencia, ahorro, entretenimiento).
+- [plan-ahorro-belo](https://raw.githubusercontent.com/LucasLeguizamo/belo-agent/main/.claude/skills/plan-ahorro-belo/SKILL.md): plan de ahorro e inversión ejecutable dentro de belo.
+- [salidas-freeticket](https://raw.githubusercontent.com/LucasLeguizamo/belo-agent/main/.claude/skills/salidas-freeticket/SKILL.md): compra entradas con el saldo de entretenimiento.
+
+## Código
+
+- [Repositorio](https://github.com/LucasLeguizamo/belo-agent)
