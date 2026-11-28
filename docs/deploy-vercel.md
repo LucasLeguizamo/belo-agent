@@ -47,4 +47,4 @@ Pago de prueba: ~1 USDC a un belotag del equipo. La orden de FreeTicket queda si
 
 Después, conectá agentes con [conectar-agentes.md](conectar-agentes.md).
 
-Notas: la función tiene `maxDuration` 120 s (el chat del panel hace varias llamadas a Claude). Si el estado en Upstash está ocupado más de ~5 s, la operación responde error y se reintenta.
+Notas: la función usa el timeout por defecto de Vercel (300 s), suficiente para el chat del panel (varias llamadas a Claude). Si el estado en Upstash está ocupado más de ~5 s, la operación responde error y se reintenta.
