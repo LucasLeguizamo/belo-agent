@@ -85,37 +85,72 @@ pub fn b2b() -> Option<B2b> {
     })
 }
 
-/// Venta pagada fuera de FreeTicket (`comp: false`): queda CONFIRMADA con un QR por entrada que le
-/// llega al comprador. Devuelve el id de la venta.
-pub async fn issue_sale(
-    http: &reqwest::Client,
-    b: &B2b,
-    ticket_type_id: &str,
-    qty: u32,
-    notes: &str,
-) -> Result<String, String> {
+fn req(http: &reqwest::Client, b: &B2b, m: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
     let mut r = http
-        .post(format!("{}/api/v1/sales", b.base.trim_end_matches('/')))
+        .request(m, format!("{}/api/v1{path}", b.base.trim_end_matches('/')))
         .bearer_auth(&b.key)
-        .timeout(std::time::Duration::from_secs(20))
-        .json(&json!({
-            "buyer": {"name": b.buyer_name, "email": b.buyer_email},
-            "items": [{"ticketTypeId": ticket_type_id, "quantity": qty}],
-            "channel": "WEB", "comp": false, "notes": notes,
-        }));
+        .timeout(std::time::Duration::from_secs(20));
     if let Some(ws) = &b.workspace {
         r = r.header("X-Workspace-Id", ws);
     }
+    r
+}
+
+async fn send(r: reqwest::RequestBuilder) -> Result<Value, String> {
     let res = r.send().await.map_err(|e| e.to_string())?;
     let status = res.status();
     let body: Value = res.json().await.unwrap_or_default();
     if !status.is_success() {
         return Err(format!("FreeTicket {status}: {}", body["error"]));
     }
-    let d = &body["data"];
+    Ok(body["data"].clone())
+}
+
+/// Venta pagada fuera de FreeTicket (`comp: false`): queda CONFIRMADA con un QR por entrada.
+/// `idem` va como Idempotency-Key: un reintento devuelve la misma venta, no otra. Devuelve el id.
+pub async fn issue_sale(
+    http: &reqwest::Client,
+    b: &B2b,
+    ticket_type_id: &str,
+    qty: u32,
+    notes: &str,
+    idem: &str,
+) -> Result<String, String> {
+    let r = req(http, b, reqwest::Method::POST, "/sales")
+        .header("Idempotency-Key", idem)
+        .json(&json!({
+            "buyer": {"name": b.buyer_name, "email": b.buyer_email},
+            "items": [{"ticketTypeId": ticket_type_id, "quantity": qty}],
+            "channel": "WEB", "comp": false, "notes": notes,
+        }));
+    let d = send(r).await?;
     d["id"]
         .as_str()
         .or(d["sale"]["id"].as_str())
         .map(Into::into)
         .ok_or_else(|| "FreeTicket no devolvió el id de la venta".into())
+}
+
+/// Crear la venta no manda el correo: un resend con cualquier ticketCode de la venta le manda al
+/// comprador el correo con todos sus QR.
+pub async fn send_qr(http: &reqwest::Client, b: &B2b, sale: &str) -> Result<(), String> {
+    let d = send(req(
+        http,
+        b,
+        reqwest::Method::GET,
+        &format!("/sales/{sale}/tickets"),
+    ))
+    .await?;
+    let list = d.as_array().or(d["tickets"].as_array());
+    let code = list
+        .and_then(|l| l.iter().find_map(|t| t["ticketCode"].as_str()))
+        .ok_or("la venta no tiene entradas")?;
+    send(req(
+        http,
+        b,
+        reqwest::Method::POST,
+        &format!("/tickets/{code}/resend"),
+    ))
+    .await?;
+    Ok(())
 }
