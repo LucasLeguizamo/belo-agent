@@ -42,7 +42,7 @@ Belo expone un [MCP](docs/belo-mcp.md) en `https://b2b.belo.app/mcp` (OAuth, per
 - El modelo nunca ve las herramientas de "Operar": el servidor cotiza con un destino fijo y compara monto, destino y moneda antes de mostrar el link.
 - Crear la orden real con `POST /api/public/orders`. Queda abierto cómo se paga en COP con plata de Belo.
 
-Para conectar agentes externos por MCP (Grok, Claude, …) mirá [`docs/conectar-agentes.md`](docs/conectar-agentes.md); para desplegar en Vercel, [`docs/deploy-vercel.md`](docs/deploy-vercel.md).
+Para agentes con terminal hay un CLI de belo (`cargo install --path . --bin belo`) con su skill en [`.claude/skills/belo`](.claude/skills/belo/SKILL.md): usa el mismo MCP de belo sin cargar sus schemas en contexto. Para conectar agentes externos por MCP (Grok, Claude, …) mirá [`docs/conectar-agentes.md`](docs/conectar-agentes.md); para desplegar en Vercel, [`docs/deploy-vercel.md`](docs/deploy-vercel.md).
 
 Pendientes que dependen de terceros (acceso al MCP desde nuestra red, nombres de las herramientas, cómo se entera el agente de la confirmación) están listados en el plan.
 
