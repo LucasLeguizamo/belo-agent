@@ -18,14 +18,14 @@ const BOOL_FLAGS: [&str; 5] = ["json", "all", "operate", "wait", "no-open"];
 
 const HELP: &str = "belo — CLI del MCP de belo (https://b2b.belo.app/mcp)
 
-Sesión:  login [--operate] · logout · tools [nombre] · call <tool> [json]
+Sesión:  login [--operate] · logout · profiles · use <perfil> · tools [nombre] · call <tool> [json]
 Leer:    balances [--all] · txs [--currency C] [--type T] [--from F] [--to T] [--limit N]
          tx <id> [--wait] [--timeout SEG] · contacts [busqueda] · contact <id>
          networks <moneda> · deposit [moneda] · vaults
 Cotizar: send <destino> <monto> <moneda> [--type BELOTAG|EMAIL|CVU|CBU|ALIAS|<red>]
          swap <PAR> <BUY|SELL> <monto> [--in MONEDA] · pix <clave> <monto_brl>
 Mover:   confirm <transfer|swap|pix> <id>   (irreversible; solo tras un «sí» a ESA cotización)
-Global:  --json (respuesta completa)
+Global:  --json (respuesta completa) · --profile NOMBRE (o BELO_PROFILE; default «default»)
 Salidas: 0 ok · 1 error · 2 operación failed · 3 sigue pendiente al vencer --wait";
 
 fn die(msg: &str, fix: &str) -> ! {
@@ -61,15 +61,33 @@ fn wallet_die(e: WalletError) -> ! {
     }
 }
 
-// ---------- sesión local (~/.config/belo/session.json, 0600) ----------
+// ---------- sesiones locales (~/.config/belo/profiles/<perfil>.json, 0600) ----------
 
-fn path() -> PathBuf {
-    let base = env::var("BELO_CONFIG_DIR")
+/// Perfil activo: `--profile` > `BELO_PROFILE` > `belo use` (archivo `active`) > "default". Un perfil = una cuenta de belo logueada.
+static PROFILE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+fn valid_profile(p: &str) -> bool {
+    !p.is_empty()
+        && p.len() <= 40
+        && p.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn profile() -> &'static str {
+    PROFILE.get().map(String::as_str).unwrap_or("default")
+}
+
+fn profiles_dir() -> PathBuf {
+    env::var("BELO_CONFIG_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| {
             PathBuf::from(env::var("HOME").unwrap_or(".".into())).join(".config/belo")
-        });
-    base.join("session.json")
+        })
+        .join("profiles")
+}
+
+fn path() -> PathBuf {
+    profiles_dir().join(format!("{}.json", profile()))
 }
 
 fn load() -> Value {
@@ -230,7 +248,8 @@ async fn login(operate: bool, open_browser: bool) {
     s["scope"] = t["scope"].as_str().map(Into::into).unwrap_or(json!(scope));
     save(&s);
     println!(
-        "ok: conectado · permisos: {}",
+        "ok: perfil «{}» conectado · permisos: {}",
+        profile(),
         if operate {
             "consultar + operar"
         } else {
@@ -265,7 +284,17 @@ async fn access_token(s: &mut Value) -> String {
             save(s);
             s["access"].as_str().unwrap().into()
         }
-        Err(e) if e.contains("invalid_grant") => wallet_die(WalletError::NotConnected),
+        Err(e) if e.contains("invalid_grant") => {
+            // Otro proceso con el mismo perfil pudo renovar primero (el refresh token rota): usar el suyo.
+            let fresh = load();
+            match fresh["access"].as_str() {
+                Some(t) if t != tok && fresh["exp"].as_u64().unwrap_or(0) > now() + 60 => {
+                    *s = fresh.clone();
+                    t.into()
+                }
+                _ => wallet_die(WalletError::NotConnected),
+            }
+        }
         Err(e) => wallet_die(WalletError::Ambiguous(format!("renovar sesión: {e}"))),
     }
 }
@@ -318,7 +347,7 @@ async fn post(
     }
 }
 
-/// Un request JSON-RPC; la sesión MCP se reusa entre invocaciones (se guarda en session.json).
+/// Un request JSON-RPC; la sesión MCP se reusa entre invocaciones (se guarda en el perfil).
 async fn rpc(method: &str, params: Value) -> Result<Value, WalletError> {
     let mut s = load();
     let tok = access_token(&mut s).await;
@@ -495,6 +524,24 @@ impl Args {
 #[tokio::main]
 async fn main() {
     let a = Args::parse(env::args().skip(1));
+    let p = a
+        .flags
+        .get("profile")
+        .cloned()
+        .or_else(|| env::var("BELO_PROFILE").ok())
+        .or_else(|| {
+            fs::read_to_string(profiles_dir().join("active"))
+                .ok()
+                .map(|s| s.trim().to_string())
+        })
+        .unwrap_or_else(|| "default".into());
+    if !valid_profile(&p) {
+        die(
+            "nombre de perfil inválido",
+            "usá letras, números, - o _ (máx. 40)",
+        );
+    }
+    PROFILE.set(p).ok();
     let cmd = a.pos.first().map(String::as_str).unwrap_or("help");
     let raw = a.has("json");
     let show = |v: Value| {
@@ -508,7 +555,60 @@ async fn main() {
         "login" => login(a.has("operate"), !a.has("no-open")).await,
         "logout" => {
             let _ = fs::remove_file(path());
-            println!("ok: sesión local borrada (en belo el acceso dura 15 min más)")
+            println!(
+                "ok: sesión «{}» borrada (en belo el acceso dura 15 min más)",
+                profile()
+            )
+        }
+        "use" => {
+            let n = a.arg(1, "perfil");
+            if !valid_profile(n) || !profiles_dir().join(format!("{n}.json")).exists() {
+                die(
+                    &format!("no existe el perfil «{n}»"),
+                    "belo profiles · o belo login --profile NOMBRE",
+                );
+            }
+            let _ = fs::create_dir_all(profiles_dir());
+            fs::write(profiles_dir().join("active"), n).unwrap_or_else(|e| die(&e.to_string(), ""));
+            println!("ok: cuenta activa «{n}»");
+        }
+        "profiles" => {
+            let mut names: Vec<String> = fs::read_dir(profiles_dir())
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| {
+                    e.file_name()
+                        .to_str()?
+                        .strip_suffix(".json")
+                        .map(String::from)
+                })
+                .collect();
+            names.sort();
+            if names.is_empty() {
+                println!("sin perfiles: belo login [--profile NOMBRE]");
+            }
+            for n in names {
+                let v: Value = fs::read_to_string(profiles_dir().join(format!("{n}.json")))
+                    .ok()
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
+                let mode = if v["scope"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("transfers:initiate"))
+                {
+                    "operar"
+                } else {
+                    "consultar"
+                };
+                let state = if v["refresh"].is_string() || v["exp"].as_u64().unwrap_or(0) > now() {
+                    mode
+                } else {
+                    "sin sesión"
+                };
+                let mark = if n == profile() { "*" } else { " " };
+                println!("{mark} {n}\t{state}");
+            }
         }
         "tools" => {
             let v = rpc("tools/list", json!({}))
@@ -697,6 +797,8 @@ mod tests {
         assert_eq!(address_type("2850590940090418135201"), Some("CBU"));
         assert_eq!(address_type("mi.alias.belo"), None);
         assert_eq!(address_type("@lucas"), None);
+        assert!(valid_profile("empresa_2") && valid_profile("personal-ar"));
+        assert!(!valid_profile("../x") && !valid_profile("") && !valid_profile("a b"));
         let a = Args::parse(
             ["send", "x", "--json", "--type", "alias", "1.00"]
                 .map(String::from)

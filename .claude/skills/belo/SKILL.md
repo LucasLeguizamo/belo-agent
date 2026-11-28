@@ -25,7 +25,22 @@ belo login             # solo consultar. Abre el navegador: Google o código por
 belo login --operate   # además transferir, convertir y pix (tildar «Operar» en belo)
 ```
 
-El login lo hace la persona (pedile que corra `! belo login`). Sesión en `~/.config/belo/session.json` (0600), se renueva sola. Error `fix: belo login` → sesión vencida o sin permisos.
+El login lo hace la persona (pedile que corra `! belo login`). Sesión en `~/.config/belo/profiles/<perfil>.json` (0600), se renueva sola. Error `fix: belo login` → sesión vencida o sin permisos.
+
+### Varias cuentas (perfiles)
+
+Cada perfil es una cuenta de belo logueada; pueden estar todas abiertas a la vez.
+
+```bash
+belo login --profile personal                # una sesión por cuenta
+belo login --profile empresa --operate
+belo profiles                                # lista; * = activa, y si puede consultar u operar
+belo use empresa                             # cambia la cuenta activa (persistente)
+belo balances --profile personal             # una sola vez, sin cambiar la activa
+BELO_PROFILE=personal belo txs               # idem, para un proceso o script
+```
+
+Prioridad: `--profile` > `BELO_PROFILE` > `belo use` > `default`. Antes de cotizar o confirmar con más de un perfil, decile a la persona desde qué cuenta sale la plata. Cotizá y confirmá con el mismo perfil (un id de otra cuenta da `not_found`). Si hay agentes en paralelo, pasá `--profile` explícito en vez de `belo use`, porque `use` cambia la cuenta activa para todos.
 
 ## Comandos
 
