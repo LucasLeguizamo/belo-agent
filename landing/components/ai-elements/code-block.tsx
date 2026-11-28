@@ -20,7 +20,10 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
+
+const noopSubscribe = () => () => {};
 import type {
   BundledLanguage,
   BundledTheme,
@@ -384,9 +387,11 @@ export const CodeBlockContent = ({
   const rawTokens = useMemo(() => createRawTokens(code), [code]);
 
   // Synchronous cache lookup — avoids setState in effect for cached results
+  // En el servidor (prerender) la caché puede estar llena y en el cliente no: hasta hidratar, tokens crudos.
+  const hydrated = useSyncExternalStore(noopSubscribe, () => true, () => false);
   const syncTokens = useMemo(
-    () => highlightCode(code, language) ?? rawTokens,
-    [code, language, rawTokens]
+    () => (hydrated ? (highlightCode(code, language) ?? rawTokens) : rawTokens),
+    [code, language, rawTokens, hydrated]
   );
 
   // Async highlighting result (populated after shiki loads)
