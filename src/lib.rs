@@ -408,7 +408,7 @@ async fn llms_txt() -> impl IntoResponse {
 perfila, arma presupuesto y plan de ahorro con sus cobros reales, y compra entradas de FreeTicket dentro de reglas que fija la persona. \
 El agente solo lee y propone; mover plata lo aprueba la persona en belo.\n\n\
 ## Conectarse\n\n- MCP (Streamable HTTP, JSON): POST /mcp con `Authorization: Bearer <token de agente>`. \
-Herramientas: ver_finanzas, ver_cobros, calcular_presupuesto, simular_meta, ver_guia, ver_reglas, buscar_eventos, ver_disponibilidad, proponer_compra, estado_compra.\n\n\
+Herramientas: ver_finanzas, ver_cobros, calcular_presupuesto, simular_meta, ver_guia, ver_reglas, buscar_eventos, ver_disponibilidad, proponer_compra, estado_compra, cotizar_conversion (ARS↔USDC/USDT, solo cotiza), proponer_conversion (siempre la aprueba la persona).\n\n\
 ## Guías\n\n{guias}"
         ),
     )
@@ -512,7 +512,12 @@ mod tests {
         let (code, _, v) = send(&c, "GET", "/api/state", Some("secreto"), Value::Null).await;
         assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
         assert!(v["error"].as_str().unwrap().contains("Upstash"));
-        for name in ["proponer_compra", "ver_reglas", "estado_compra"] {
+        for name in [
+            "proponer_compra",
+            "ver_reglas",
+            "estado_compra",
+            "proponer_conversion",
+        ] {
             let call = rpc("tools/call", json!({"name": name, "arguments": {}}));
             let (code, _, _) = send(&c, "POST", "/mcp", Some("tok1"), call).await;
             assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE, "{name}");
@@ -693,6 +698,8 @@ mod tests {
                 "ver_cobros",
                 "calcular_presupuesto",
                 "simular_meta",
+                "cotizar_conversion",
+                "proponer_conversion",
                 "ver_guia",
                 "estado_compra"
             ]

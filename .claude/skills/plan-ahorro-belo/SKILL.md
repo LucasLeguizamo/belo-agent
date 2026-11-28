@@ -13,7 +13,7 @@ Entrada: la ficha de `perfil-cliente` y el reparto de `presupuesto-freelance`. S
 |---|---|---|
 | Saldo en USDC / USDT | ahorrar en dólares digitales; si `rendimiento` trae tasa, esa plata rinde sola | la persona, ya está |
 | Alcancías | separar plata por meta (emergencia, viaje, equipo) y ver cuánto ganó | la persona, en la app de belo. Desde agentes solo se leen |
-| Convertir pesos a USDC | proteger del peso lo que no se gasta este mes | se cotiza y la persona aprueba en belo, una vez por operación |
+| Convertir pesos (ARS) a USDC/USDT | proteger del peso lo que no se gasta este mes | `cotizar_conversion` cotiza; `proponer_conversion` la deja pendiente y la persona la aprueba en el panel y en belo, una vez por operación |
 | Saldo de entretenimiento (belo-agent) | ponerle techo a las salidas, como % de lo cobrado | la persona guarda el % en el panel |
 
 **No hay**: acciones, bonos, plazo fijo, cripto volátil, trading automático ni débitos programados desde los agentes. Si la persona los pide, decí que desde acá no se puede y que no lo vas a improvisar con transferencias. Nunca prometas un rendimiento: citá la tasa que da belo hoy y aclará que puede cambiar.
@@ -37,7 +37,7 @@ Entrada: la ficha de `perfil-cliente` y el reparto de `presupuesto-freelance`. S
 - Conectado por MCP (Grok, Instinct): para una meta, **no calcules el aporte ni los meses a mano**: llamá `simular_meta {monto_meta, ya_tengo?, meses | aporte_mensual}`. Con `meses` devuelve el aporte mensual necesario; con `aporte_mensual`, los meses necesarios. Trae el interés estimado con la tasa anual que informa belo (null y una nota si belo no informa tasa: no inventes una) y todo viene marcado como estimado. Para el fondo de emergencia usá el mismo tool con la meta de 3 o 6 meses de fijos. El resto de esta sección es el camino de Claude Code (CLI).
 
 - Todo en centavos enteros, montos como string decimal. Redondeá **para abajo** lo que se aparta y lo que se puede gastar.
-- No sumes ARS con USD sin una tasa. Para la tasa, cotizá una conversión (`belo swap` en el CLI, o la cotización del MCP de belo si el agente lo tiene conectado): cotizar no mueve plata. Sin ninguno de los dos, mostrá el plan solo en USD y pedile a la persona la tasa que ve en la app. Decí qué tasa usaste y cuándo vence.
+- No sumes ARS con USD sin una tasa. Para la tasa, cotizá la conversión: `cotizar_conversion {de: "ARS", a: "USDC", monto}` por MCP (o `belo swap` en el CLI): cotizar no mueve plata. Sin ninguno de los dos, mostrá el plan solo en USD y pedile a la persona la tasa que ve en la app. Decí qué tasa usaste y cuándo vence.
 - Interés estimado de un mes = saldo × tasa anual ÷ 12, marcado como "estimado con la tasa de hoy".
 
 ## Formato del plan
@@ -52,7 +52,7 @@ Revisar: <fecha, 30 días después o el próximo cobro grande>
 
 Después de mostrarlo:
 
-- Si incluye convertir pesos, ofrecé cotizarlo ahora. La conversión solo se confirma con un sí a **esa** cotización (monto, tasa, comisión, vencimiento); un sí al plan no alcanza.
+- Si incluye convertir pesos, ofrecé cotizarlo ahora con `cotizar_conversion` y mostrá lo que devuelve (sale, recibe, tasa, comisión, vencimiento). Solo con un sí a **esa** cotización llamá `proponer_conversion {de, a, monto, reason}`; un sí al plan no alcanza. La propuesta siempre queda pendiente: la confirmación la da la persona en el panel y después en la app de belo, y vos no la podés aprobar ni saltear. Si al aprobar la tasa empeora más de 1 %, el servidor no convierte y vuelve a pedir aprobación. Seguila con `estado_compra {id}` y decí ARS, no ARGt.
 - Si cambia el % de entretenimiento, que la persona lo guarde en el panel de belo-agent. Las compras de entradas siguen la skill `salidas-freeticket`.
 - Guardá el plan en la memoria del bot junto a la ficha y, en la revisión, compará lo planeado con lo que muestra `ver_finanzas`.
 

@@ -16,11 +16,13 @@ const INSTRUCTIONS: &str = "Este servidor aplica las reglas de gasto del usuario
 las aprueba una persona (o las reglas, si son chicas) y el monto lo vuelve a leer el servidor del vendedor: nunca confíes en un precio tuyo. \
 Para finanzas: ver_guia {tema: perfil-cliente}, ver_finanzas, y después presupuesto-freelance y plan-ahorro-belo (ver_guia). \
 Las cuentas las hace el servidor, no las rehagas: ver_cobros (cobros por mes y regularidad), calcular_presupuesto (reparto) y simular_meta (aporte o meses para una meta); solo lectura y estimadas. \
+Para pasar pesos (ARS) a dólares digitales (USDC/USDT) o al revés: cotizar_conversion {de, a, monto} solo cotiza; proponer_conversion {de, a, monto, reason} deja la propuesta SIEMPRE pendiente de la persona (la aprueba en el panel y después en la app de belo) y se sigue con estado_compra. \
 Para salidas: ver_reglas, buscar_eventos, ver_disponibilidad, proponer_compra, estado_compra. \
 / This server enforces the user's spending rules. You can only PROPOSE ticket purchases and query; \
 a human approves, and the amount is re-read from the merchant, so never rely on a price of your own. \
 Suggested flow: ver_reglas, buscar_eventos, ver_disponibilidad, proponer_compra, estado_compra. \
-Finance maths (ver_cobros, calcular_presupuesto, simular_meta) is done by the server, read-only and estimated: do not redo it.";
+Finance maths (ver_cobros, calcular_presupuesto, simular_meta) is done by the server, read-only and estimated: do not redo it. \
+ARS to USDC/USDT (or back): cotizar_conversion only quotes; proponer_conversion always waits for a human (panel, then the belo app); follow it with estado_compra.";
 
 /// Las skills, servidas a agentes que no leen archivos (Grok, Instinct): una sola fuente, `.claude/skills`.
 pub const GUIAS: [(&str, &str); 4] = [
@@ -144,15 +146,30 @@ fn tools() -> Value {
             "meses": {"type": "integer", "minimum": 1, "maximum": 120, "description": "Plazo / months"},
             "aporte_mensual": {"type": "string", "description": "Aporte por mes, string decimal / monthly contribution"}},
             "required": ["monto_meta"], "additionalProperties": false}},
+        {"name": "cotizar_conversion",
+         "description": "Solo lectura. Cotiza pasar pesos (ARS) a dólares digitales (USDC o USDT) o al revés, sin mover plata: devuelve cuánto sale, cuánto recibe, tasa, comisión, vencimiento y debits. `monto` es lo que SALE, en la moneda `de`, string decimal. Para convertir de verdad usá proponer_conversion. / Read-only quote for ARS to USDC/USDT or back; nothing moves. `monto` is what you pay, in currency `de`.",
+         "inputSchema": {"type": "object", "properties": {
+            "de": {"type": "string", "enum": ["ARS", "USDC", "USDT"], "description": "Moneda que sale / currency you pay"},
+            "a": {"type": "string", "enum": ["ARS", "USDC", "USDT"], "description": "Moneda que recibís / currency you get"},
+            "monto": {"type": "string", "description": "Monto en la moneda de, string decimal, ej. \"50000.00\" / amount in `de`"}},
+            "required": ["de", "a", "monto"], "additionalProperties": false}},
+        {"name": "proponer_conversion",
+         "description": "Propone pasar pesos (ARS) a USDC/USDT o al revés. NO convierte: queda SIEMPRE pendiente de que la persona la apruebe en el panel (aunque sea chica; si el agente está pausado, se rechaza) y después la confirma en la app de belo. Al aprobar, el servidor cotiza de nuevo y, si lo que recibís empeora más de 1 %, pide aprobar otra vez. No gasta el presupuesto de entretenimiento. Guardá el número de propuesta y consultalo con estado_compra. / Proposes a currency conversion; a human always approves it.",
+         "inputSchema": {"type": "object", "properties": {
+            "de": {"type": "string", "enum": ["ARS", "USDC", "USDT"]},
+            "a": {"type": "string", "enum": ["ARS", "USDC", "USDT"]},
+            "monto": {"type": "string", "description": "Monto en la moneda de, string decimal / amount in `de`"},
+            "reason": {"type": "string", "description": "Por qué, en una frase simple para el usuario"}},
+            "required": ["de", "a", "monto", "reason"], "additionalProperties": false}},
         {"name": "ver_guia",
          "description": "Devuelve la guía (skill) a seguir: perfil-cliente (perfilar al usuario), presupuesto-freelance (repartir lo cobrado), plan-ahorro-belo (plan de ahorro e inversión dentro de belo), salidas-freeticket (comprar entradas). Leela antes de aconsejar. / Returns the playbook for a task.",
          "inputSchema": {"type": "object", "properties": {
             "tema": {"type": "string", "enum": ["perfil-cliente", "presupuesto-freelance", "plan-ahorro-belo", "salidas-freeticket"]}},
             "required": ["tema"], "additionalProperties": false}},
         {"name": "estado_compra",
-         "description": "Estado de una propuesta: pending_human, quoting, awaiting_belo, executed, rejected, expired o review (no se sabe si belo cobró: la persona revisa), con la nota final. / Status of a proposal.",
+         "description": "Estado de una propuesta (compra de entradas o conversión; las conversiones traen tipo, de, a, sale, recibe_aprox y tasa): pending_human, quoting, awaiting_belo, executed, rejected, expired o review (no se sabe si belo cobró: la persona revisa), con la nota final. / Status of a proposal.",
          "inputSchema": {"type": "object", "properties": {
-            "id": {"type": "integer", "description": "Número de propuesta que devolvió proponer_compra"}},
+            "id": {"type": "integer", "description": "Número de propuesta que devolvió proponer_compra o proponer_conversion"}},
             "required": ["id"], "additionalProperties": false}}
     ])
 }
@@ -196,6 +213,15 @@ async fn call_tool(c: &Ctx, agent: &str, name: &str, a: &Value) -> Result<String
             }
             let reason: String = reason.chars().take(300).collect();
             let r = engine::propose(c, agent, &slug()?, &tt, &a["qty"], &reason).await?;
+            Ok(json!({ "resultado": r }).to_string())
+        }
+        "cotizar_conversion" => Ok(engine::quote_swap(c, a).await?.to_string()),
+        "proponer_conversion" => {
+            let reason: String = s("reason").chars().take(300).collect();
+            if reason.is_empty() {
+                return Err("Falta reason".into());
+            }
+            let r = engine::propose_swap(c, agent, a, &reason).await?;
             Ok(json!({ "resultado": r }).to_string())
         }
         "ver_finanzas" => Ok(engine::finances(c).await?.to_string()),
@@ -255,7 +281,14 @@ pub async fn handle(State(c): State<Ctx>, headers: HeaderMap, body: Bytes) -> Re
     let p = &msg["params"];
     let touches_state = matches!(
         p["name"].as_str(),
-        Some("ver_reglas" | "ver_finanzas" | "proponer_compra" | "estado_compra")
+        Some(
+            "ver_reglas"
+                | "ver_finanzas"
+                | "proponer_compra"
+                | "estado_compra"
+                | "cotizar_conversion"
+                | "proponer_conversion"
+        )
     );
     if msg["method"] == "tools/call" && touches_state && !c.money_ready() {
         return reply(

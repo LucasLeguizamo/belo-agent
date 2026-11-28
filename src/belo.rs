@@ -82,6 +82,67 @@ pub struct Quote {
     pub expires_at: u64,
 }
 
+/// Cotización de una conversión (belo_preview_swap). Todo en centavos; la tasa es el string de belo.
+#[derive(Debug, Clone)]
+pub struct SwapQuote {
+    pub id: String,
+    pub expires_at: u64,
+    pub rate: String,
+    pub fee: String,
+    pub pay_cents: i64,
+    pub get_cents: i64,
+    /// (moneda de belo, centavos): qué saldos pagan.
+    pub debits: Vec<(String, i64)>,
+}
+
+pub const ARS: &str = "ARGt";
+
+/// "ARS"/"ARGt" → "ARGt"; "usdc" → "USDC". Solo pesos y dólares digitales.
+pub fn norm_currency(c: &str) -> Option<&'static str> {
+    match c.trim().to_uppercase().as_str() {
+        "ARS" | "ARGT" => Some(ARS),
+        "USDC" => Some("USDC"),
+        "USDT" => Some("USDT"),
+        _ => None,
+    }
+}
+
+/// Lo que ve la gente y el agente: pesos son ARS.
+pub fn show_currency(c: &str) -> &str {
+    if c == ARS {
+        "ARS"
+    } else {
+        c
+    }
+}
+
+/// Tasa fija del modo simulado (pesos por dólar). `SIM_ARS_PER_USD`, 1200 por defecto.
+pub fn sim_ars_per_usd() -> i64 {
+    std::env::var("SIM_ARS_PER_USD")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(1_200)
+}
+
+/// Cotización de juguete con tasa entera (pesos por dólar): lo que recibe sale redondeado para abajo.
+pub fn fixed_swap(id: String, from: &str, cents: i64, rate: i64) -> SwapQuote {
+    let get = if from == ARS {
+        cents / rate
+    } else {
+        cents.saturating_mul(rate)
+    };
+    SwapQuote {
+        id,
+        expires_at: now() + TTL_SECS,
+        rate: format!("{rate}.00"),
+        fee: "0.00".into(),
+        pay_cents: cents,
+        get_cents: get,
+        debits: vec![(from.into(), cents)],
+    }
+}
+
 #[derive(Debug, PartialEq, Clone)]
 pub enum QuoteStatus {
     /// La persona todavía no aprobó en belo.
@@ -446,18 +507,97 @@ impl<A: BeloApi> BeloWallet<A> {
     /// Pide la operación sin esperar: belo le pide la aprobación a la persona (app o link con código).
     /// Ambiguo (timeout) → Ok(None): el estado real lo dice belo_get_transaction.
     pub async fn confirm(&self, id: &str) -> Result<Option<String>, WalletError> {
+        self.confirm_tool("belo_confirm_transfer", id).await
+    }
+
+    pub async fn swap_confirm(&self, id: &str) -> Result<Option<String>, WalletError> {
+        self.confirm_tool("belo_confirm_swap", id).await
+    }
+
+    async fn confirm_tool(&self, tool: &str, id: &str) -> Result<Option<String>, WalletError> {
         match self
             .api
-            .call(
-                "belo_confirm_transfer",
-                json!({"transactionId": id, "waitForApproval": false}),
-            )
+            .call(tool, json!({"transactionId": id, "waitForApproval": false}))
             .await
         {
             Ok(v) => Ok(find_https(&v)),
             Err(WalletError::Ambiguous(_)) => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    /// Cotiza una conversión (no debita nada). `cents` está en la moneda `from`; el par es siempre
+    /// "<dólar>/ARGt" y el tipo va respecto del dólar (base): pagar pesos = BUY, pagar dólares = SELL.
+    /// Falla cerrado: sin débito exacto en `from` o sin saber cuánto se recibe, no hay cotización.
+    // ponytail: la forma de la respuesta no está verificada contra belo real (la cuenta de prueba no tenía
+    // saldo para cotizar): lo que se recibe se lee de `credits` [{currency, amount}] o de `receiveAmount`/`toAmount`.
+    pub async fn swap_preview(
+        &self,
+        from: &str,
+        to: &str,
+        cents: i64,
+    ) -> Result<SwapQuote, WalletError> {
+        if cents <= 0 {
+            return Err(WalletError::Rejected("monto inválido".into()));
+        }
+        let (dollar, ty) = if from == ARS {
+            (to, "BUY")
+        } else {
+            (from, "SELL")
+        };
+        let p = self
+            .api
+            .call(
+                "belo_preview_swap",
+                json!({"pairCode": format!("{dollar}/{ARS}"), "quoteAmount": cents_to_dec(cents),
+                       "quoteCurrency": from, "type": ty}),
+            )
+            .await?;
+        let d = data(&p);
+        let bad = |why: &str| Err(WalletError::Rejected(format!("{why}: no se confirmó")));
+        let Some(id) = d["id"].as_str() else {
+            return bad("belo no devolvió la cotización");
+        };
+        let legs = |k: &str, cur: &str| -> Option<i64> {
+            let mut sum = 0i64;
+            for x in d[k].as_array()? {
+                let c = x["currency"].as_str().or(x["currencyCode"].as_str())?;
+                (c == cur).then_some(())?; // una pata en otra moneda: no se entiende
+                sum += dec_to_cents(x["amount"].as_str()?, true)?;
+            }
+            Some(sum)
+        };
+        let debits = match d["debits"].as_array() {
+            Some(_) => match legs("debits", from) {
+                Some(t) if t == cents => vec![(from.to_string(), t)],
+                _ => return bad("belo debitaría algo distinto de lo cotizado"),
+            },
+            None => vec![(from.to_string(), cents)],
+        };
+        let get = legs("credits", to)
+            .or_else(|| {
+                ["receiveAmount", "toAmount"]
+                    .iter()
+                    .find_map(|k| dec_to_cents(d[k].as_str()?, false))
+            })
+            .filter(|g| *g > 0);
+        let Some(get_cents) = get else {
+            return bad("belo no informó cuánto se recibe");
+        };
+        let s = |k: &str| d[k].as_str().unwrap_or("?");
+        Ok(SwapQuote {
+            id: id.into(),
+            expires_at: d["expiresAt"]
+                .as_str()
+                .and_then(parse_iso)
+                .filter(|t| *t > now())
+                .unwrap_or(now() + TTL_SECS),
+            rate: s("exchangeRate").chars().take(40).collect(),
+            fee: s("fee").chars().take(40).collect(),
+            pay_cents: cents,
+            get_cents,
+            debits,
+        })
     }
 
     pub async fn quote(
@@ -622,6 +762,46 @@ impl AnyWallet {
         }
     }
 
+    /// Cotiza una conversión. `keep`: en simulado, dejar la cotización registrada para poder confirmarla.
+    pub async fn swap_preview(
+        &self,
+        st: &Store,
+        from: &str,
+        to: &str,
+        cents: i64,
+        keep: bool,
+    ) -> Result<SwapQuote, WalletError> {
+        match self {
+            AnyWallet::Sim => {
+                if cents <= 0 {
+                    return Err(WalletError::Rejected("monto inválido".into()));
+                }
+                let mut q =
+                    fixed_swap("BELO-SIM-COTIZACION".into(), from, cents, sim_ars_per_usd());
+                if keep {
+                    let r = st.with(|s| s.wallet.quote_swap(cents)).await;
+                    q.id = r
+                        .map_err(WalletError::Ambiguous)?
+                        .map_err(WalletError::Rejected)?
+                        .id;
+                }
+                Ok(q)
+            }
+            AnyWallet::Belo(w) => w.swap_preview(from, to, cents).await,
+            #[cfg(test)]
+            AnyWallet::Fake(w) => w.swap_preview(from, to, cents).await,
+        }
+    }
+
+    pub async fn swap_confirm(&self, id: &str) -> Result<Option<String>, WalletError> {
+        match self {
+            AnyWallet::Sim => Ok(None),
+            AnyWallet::Belo(w) => w.swap_confirm(id).await,
+            #[cfg(test)]
+            AnyWallet::Fake(w) => w.swap_confirm(id).await,
+        }
+    }
+
     /// Sim: la cotización ya quedó esperando el "código" en preview.
     pub async fn confirm(&self, id: &str) -> Result<Option<String>, WalletError> {
         match self {
@@ -657,6 +837,9 @@ struct SimQuote {
     cents: i64,
     confirmed: bool,
     expires_at: u64,
+    /// Conversión: no toca el saldo USDC de prueba (ponytail: el simulado no lleva saldo en pesos).
+    #[serde(default)]
+    swap: bool,
 }
 
 impl SimWallet {
@@ -685,6 +868,7 @@ impl SimWallet {
                 cents,
                 confirmed: false,
                 expires_at,
+                swap: false,
             },
         );
         Ok(Quote {
@@ -692,6 +876,14 @@ impl SimWallet {
             approval_url: None,
             expires_at,
         })
+    }
+
+    pub fn quote_swap(&mut self, cents: i64) -> Result<Quote, String> {
+        let q = self.quote(cents, "", "")?;
+        if let Some(sq) = self.quotes.get_mut(&q.id) {
+            sq.swap = true;
+        }
+        Ok(q)
     }
 
     pub fn status(&self, id: &str) -> QuoteStatus {
@@ -709,10 +901,12 @@ impl SimWallet {
             return Err("La cotización ya no está esperando confirmación".into());
         }
         let q = self.quotes.get_mut(id).ok_or("cotización desconocida")?;
-        if q.cents > self.usdc_cents {
-            return Err("saldo insuficiente".into());
+        if !q.swap {
+            if q.cents > self.usdc_cents {
+                return Err("saldo insuficiente".into());
+            }
+            self.usdc_cents -= q.cents;
         }
-        self.usdc_cents -= q.cents;
         q.confirmed = true;
         Ok(())
     }
@@ -758,6 +952,8 @@ pub struct FakeState {
     pub calls: Vec<String>,
     /// Tasa anual (%) de USDC que informa el falso; None = sin rendimiento.
     pub rate: Option<String>,
+    /// El próximo preview de swap devuelve que se recibe esto (belo empeoró la tasa).
+    pub swap_get: Option<String>,
 }
 
 #[cfg(test)]
@@ -801,7 +997,26 @@ impl BeloApi for FakeBelo {
                                    "expiresAt": "2026-11-28T00:15:00Z", "debits": [{"currency": "USDC", "amount": amount}]}}),
                 )
             }
-            "belo_confirm_transfer" => {
+            "belo_preview_swap" => {
+                let id = format!("00000000-0000-4000-8000-{:012}", s.txs.len() + 1);
+                let pay = a["quoteAmount"].as_str().unwrap().to_string();
+                let from = a["quoteCurrency"].as_str().unwrap().to_string();
+                let dollar = a["pairCode"].as_str().unwrap().split('/').next().unwrap();
+                let to = if from == "ARGt" { dollar } else { "ARGt" };
+                let p = dec_to_cents(&pay, true).unwrap();
+                let get = s.swap_get.clone().unwrap_or_else(|| {
+                    cents_to_dec(if from == "ARGt" { p / 1_000 } else { p * 1_000 })
+                });
+                s.txs
+                    .insert(id.clone(), (pay.clone(), "preview".into(), None));
+                Ok(
+                    json!({"data": {"id": id, "fee": "0.00", "exchangeRate": "1000.00",
+                                   "expiresAt": iso_utc(now() + TTL_SECS),
+                                   "debits": [{"currency": from, "amount": pay}],
+                                   "credits": [{"currency": to, "amount": get}]}}),
+                )
+            }
+            "belo_confirm_transfer" | "belo_confirm_swap" => {
                 let id = a["transactionId"].as_str().unwrap();
                 let t = s.txs.get_mut(id).ok_or(WalletError::NotFound)?;
                 t.1 = "awaiting_approval".into();

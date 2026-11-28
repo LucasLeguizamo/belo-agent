@@ -1,6 +1,7 @@
 const $ = (s) => document.querySelector(s);
 const usd = (c) => (c / 100).toFixed(2) + " USD";
 const cop = (n) => n.toLocaleString("es-CO") + " COP";
+const cur = (c) => (c === "ARGt" ? "ARS" : c);
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 
 function render(s) {
@@ -19,12 +20,13 @@ function render(s) {
     f.budget.value = s.rules.budget_cents / 100; f.auto.value = s.rules.auto_approve_max_cents / 100;
     f.max.value = s.rules.max_tickets; f.paused.checked = s.rules.paused; f.pct.value = s.rules.fun_pct || 0;
   }
-  const label = { pending_human: "espera tu aprobación", quoting: "cotizando en belo", review: "a revisar en belo", awaiting_belo: "espera confirmación en belo", executed: "comprada", rejected: "rechazada", expired: "vencida" };
+  const label = { pending_human: "espera tu aprobación", quoting: "cotizando en belo", review: "a revisar en belo", awaiting_belo: "espera confirmación en belo", executed: "comprada / convertida", rejected: "rechazada", expired: "vencida" };
   const left = (p) => { const m = Math.max(0, Math.floor((p.expires_at * 1000 - Date.now()) / 60000)); return ` · vence en ${m} min`; };
   $("#pending").innerHTML = s.proposals.length ? [...s.proposals].reverse().map((p) => `
     <div class="card ${p.status}"><span class="tag ${p.status}">${label[p.status]}</span> <span class="mut">${esc(p.agent)}${p.status === "pending_human" || p.status === "awaiting_belo" ? left(p) : ""}${p.note && (p.status === "review" || p.status === "rejected") ? `<br><span class="${p.status}">${esc(p.note)}</span>` : ""}</span><br>
-      <b>${p.quantity} × ${esc(p.ticket_type)}</b> · ${esc(p.event_name)}<br>
-      <span class="mut">${cop(p.total_cop)} = ${usd(p.total_cents)}</span><br>
+      ${p.kind === "conversion" ? `<b>${esc(cur(p.swap_from))} → ${esc(cur(p.swap_to))}</b> · ${(p.swap_cents / 100).toFixed(2)} ${esc(cur(p.swap_from))}<br>
+      <span class="mut">Recibís ≈ ${(p.swap_get_cents / 100).toFixed(2)} ${esc(cur(p.swap_to))} · tasa ${esc(p.swap_rate)} · comisión ${esc(p.swap_fee)} · vence ${new Date(p.expires_at * 1000).toLocaleTimeString()}</span><br>` : `<b>${p.quantity} × ${esc(p.ticket_type)}</b> · ${esc(p.event_name)}<br>
+      <span class="mut">${cop(p.total_cop)} = ${usd(p.total_cents)}</span><br>`}
       <span class="mut">Por qué: ${esc(p.reason)}</span>
       ${p.why_approval && p.status === "pending_human" ? `<br><span class="pendiente">${esc(p.why_approval)}</span>` : ""}
       ${p.status === "pending_human" ? `<div class="row"><button data-id="${p.id}" data-act="approve">Aprobar</button><button class="ghost" data-id="${p.id}" data-act="reject">Rechazar</button></div>` : ""}
