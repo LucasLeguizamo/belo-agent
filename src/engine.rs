@@ -830,14 +830,14 @@ pub async fn refresh(c: &Ctx) {
     }
     let _ = c.store.with(|s| s.sweep_with(now, &seen)).await;
     if let Some(b) = freeticket::b2b() {
-        issue_tickets(c, &b).await;
+        issue_tickets(c, http(), &b).await;
     }
 }
 
 /// Pagos confirmados por belo → entrada real en FreeTicket. Se intenta UNA sola vez por propuesta
 /// (se baja `ft_due` antes de llamar y hay clave exec): nunca se emite dos veces la misma compra.
 /// Si falla, la plata ya salió: queda escrito para resolverlo a mano, sin reintentos automáticos.
-async fn issue_tickets(c: &Ctx, b2b: &freeticket::B2b) {
+async fn issue_tickets(c: &Ctx, http: &reqwest::Client, b2b: &freeticket::B2b) {
     let due: Vec<(u64, String, u32, String)> = c
         .store
         .with(|s| {
@@ -863,7 +863,7 @@ async fn issue_tickets(c: &Ctx, b2b: &freeticket::B2b) {
             continue;
         }
         let notes = format!("Pagado con belo (transacción {tx}) por belo-agent, propuesta {id}");
-        let r = freeticket::issue_sale(http(), b2b, &tt, qty, &notes).await;
+        let r = freeticket::issue_sale(http, b2b, &tt, qty, &notes).await;
         let _ = c.store.with(|s| s.attach_sale(id, r)).await;
     }
 }
@@ -1342,8 +1342,10 @@ mod tests {
             })
             .await
             .unwrap();
-        issue_tickets(&c, &b2b).await;
-        issue_tickets(&c, &b2b).await; // refrescos repetidos no emiten otra
+        // cliente propio: el global puede venir del runtime de otro test
+        let http = reqwest::Client::new();
+        issue_tickets(&c, &http, &b2b).await;
+        issue_tickets(&c, &http, &b2b).await; // refrescos repetidos no emiten otra
         assert_eq!(HITS.load(SeqCst), 1);
         let sale = c
             .store
