@@ -13,8 +13,10 @@ Nada de esto lo ejecuta el repo: crea recursos en tu cuenta. El código ya queda
    | `ADMIN_TOKEN` | **Obligatoria.** Sin ella el panel responde 503. Generá una larga: `openssl rand -hex 24`. |
    | `AGENT_TOKENS` | `Grok:<token>,Claude Desktop:<token>` (nombre:token). Cada token: 24+ caracteres, único y distinto de `ADMIN_TOKEN`; si no, el servicio no arranca. Sin tokens, nadie entra por `/mcp`. |
    | `ANTHROPIC_API_KEY` | Solo para el chat del panel. |
-   | `BELO_MODE` | `sim` (lo único implementado). |
-   | `BELO_DESTINATION` | Destino fijo del pago. |
+   | `BELO_MODE` | `sim` (default) o `real`. |
+   | `BELO_DESTINATION` | Destino fijo del pago (con `real`: el belotag que cobra). |
+   | `BELO_TOKEN_KEY` | Solo con `real`: clave para cifrar el token de belo en Upstash. `openssl rand -base64 32`. Si cambia, hay que volver a conectar belo. |
+   | `BELO_DESTINATION_TYPE`, `BELO_CURRENCY` | Opcionales con `real` (default `BELOTAG`, `USDC`). |
    | `COP_PER_USD`, `FREETICKET_API` | Opcionales. |
    ```bash
    vercel env add ADMIN_TOKEN production
@@ -34,6 +36,14 @@ Nada de esto lo ejecuta el repo: crea recursos en tu cuenta. El código ya queda
      -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
    ```
    Abrí `$URL` en el navegador: el panel pide el `ADMIN_TOKEN` una vez y lo cambia por una cookie HttpOnly (12 h); la página nunca lo guarda.
+
+## belo real (una sola vez)
+
+Con `BELO_MODE=real`, en el panel tocá **Conectar belo**: te lleva al login de belo (Google o código por correo). Tildá **Operar** además de **Consultar**. Al volver, el token queda cifrado en Upstash y se renueva solo.
+
+Cada compra que pasa las reglas pide una cotización en belo (preview → confirm sin esperar). El último paso es tuyo: aprobás en la app de belo o en el link con el código que te llega por correo. El panel se entera solo (consulta el estado cada ~5 s). Si belo responde algo que no sabemos leer, la compra queda **a revisar**: el monto sigue reservado hasta que belo diga `success` o `failed`.
+
+Pago de prueba: ~1 USDC a un belotag del equipo. La orden de FreeTicket queda simulada (pago real, orden simulada).
 
 Después, conectá agentes con [conectar-agentes.md](conectar-agentes.md).
 

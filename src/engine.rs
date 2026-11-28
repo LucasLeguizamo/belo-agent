@@ -1,17 +1,22 @@
-//! Núcleo: estado, propuestas y reglas. Lo llaman por igual el chat del panel y (luego) el MCP.
+//! Núcleo: estado, propuestas y reglas. Lo llaman por igual el chat del panel y el MCP.
 //! Un agente externo solo puede `propose` y consultar; aprobar/rechazar/confirmar/editar reglas es del panel.
+//!
+//! Nada de red con el estado tomado: cada operación con belo es
+//! decidir (lock) → hablar con belo (sin lock) → aplicar el resultado (lock).
 use crate::agent::cop;
-use crate::belo::{self, cop_to_cents, QuoteStatus, SimWallet, Wallet, TTL_SECS};
-use crate::freeticket;
+use crate::belo::{self, cop_to_cents, Quote, QuoteStatus, SimWallet, WalletError, TTL_SECS};
 use crate::policy::{self, usd, Decision};
-use crate::store::Store;
+use crate::{freeticket, http, Ctx};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 
 pub const PANEL_AGENT: &str = "Claude (panel)";
 /// Topes para que el estado (un solo valor en Upstash, ~1 MB) no crezca sin límite.
 pub const MAX_CLOSED: usize = 100;
 pub const MAX_LOG: usize = 200;
+/// Cada cuánto se le pregunta a belo por una misma operación.
+pub const POLL_SECS: u64 = 5;
 
 /// Propuestas abiertas (pendientes + esperando belo) que puede tener un mismo agente.
 pub fn max_open_per_agent() -> usize {
@@ -26,10 +31,31 @@ pub fn max_open_per_agent() -> usize {
 #[serde(rename_all = "snake_case")]
 pub enum Status {
     PendingHuman,
+    /// Pasó las reglas (o la aprobó la persona): se está pidiendo la cotización a belo.
+    Quoting,
     AwaitingBelo,
     Executed,
     Rejected,
     Expired,
+    /// No sabemos si belo cobró: queda a revisar, reserva el presupuesto y se sigue consultando.
+    Review,
+}
+
+impl Status {
+    /// Reserva presupuesto y saldo.
+    pub fn is_open(self) -> bool {
+        matches!(
+            self,
+            Status::PendingHuman | Status::Quoting | Status::AwaitingBelo | Status::Review
+        )
+    }
+    /// Puede haber una operación viva en belo.
+    fn at_belo(self) -> bool {
+        matches!(
+            self,
+            Status::Quoting | Status::AwaitingBelo | Status::Review
+        )
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -41,6 +67,8 @@ pub struct Proposal {
     pub event_slug: String,
     pub starts_at: String,
     pub ticket_type: String,
+    #[serde(default)]
+    pub ticket_type_id: String,
     pub quantity: u32,
     pub total_cop: i64,
     pub total_cents: i64,
@@ -53,6 +81,9 @@ pub struct Proposal {
     pub expires_at: u64,
     pub quote_id: Option<String>,
     pub approval_url: Option<String>,
+    /// Última vez que se le preguntó a belo por esta operación.
+    #[serde(default)]
+    pub checked_at: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -67,7 +98,7 @@ pub struct LogEntry {
 #[derive(Serialize, Deserialize)]
 pub struct AppState {
     pub rules: policy::Rules,
-    // ponytail: solo billetera simulada; con belo real pasa a enum/async (ver belo.rs).
+    /// Solo se usa con BELO_MODE=sim.
     pub wallet: SimWallet,
     pub cop_per_usd: i64,
     /// Sale de la config, nunca se persiste.
@@ -85,6 +116,7 @@ pub struct Priced {
     pub event_slug: String,
     pub starts_at: String,
     pub ticket_type: String,
+    pub ticket_type_id: String,
     pub quantity: u32,
     pub total_cop: i64,
     pub total_cents: i64,
@@ -149,11 +181,14 @@ impl AppState {
     /// Se queda con las propuestas abiertas, las últimas MAX_CLOSED cerradas y las últimas MAX_LOG entradas.
     /// Se llama antes de guardar, nunca en medio de una operación (cambia índices).
     pub fn prune(&mut self) {
-        let open = |p: &Proposal| matches!(p.status, Status::PendingHuman | Status::AwaitingBelo);
-        let closed = self.proposals.iter().filter(|p| !open(p)).count();
+        let closed = self
+            .proposals
+            .iter()
+            .filter(|p| !p.status.is_open())
+            .count();
         let mut drop = closed.saturating_sub(MAX_CLOSED);
         self.proposals.retain(|p| {
-            if drop > 0 && !open(p) {
+            if drop > 0 && !p.status.is_open() {
                 drop -= 1;
                 return false;
             }
@@ -163,54 +198,86 @@ impl AppState {
         self.log.drain(..extra);
     }
 
-    /// (pendientes + esperando belo, solo esperando belo), sin contar `except`.
+    /// (todo lo abierto, solo lo que está en belo), sin contar `except`.
     fn inflight(&self, except: Option<u64>) -> (i64, i64) {
-        let sum = |s: Status| -> i64 {
+        let sum = |f: fn(Status) -> bool| -> i64 {
             self.proposals
                 .iter()
-                .filter(|p| p.status == s && Some(p.id) != except)
+                .filter(|p| f(p.status) && Some(p.id) != except)
                 .map(|p| p.total_cents)
                 .sum()
         };
-        let awaiting = sum(Status::AwaitingBelo);
-        (awaiting + sum(Status::PendingHuman), awaiting)
+        (sum(Status::is_open), sum(Status::at_belo))
     }
 
-    fn evaluate(&self, p: &Proposal) -> Decision {
-        let (inflight, awaiting) = self.inflight(Some(p.id));
+    /// `balance` = saldo que informó la billetera (sin descontar lo reservado).
+    fn evaluate(&self, p: &Proposal, balance: i64) -> Decision {
+        let (inflight, at_belo) = self.inflight(Some(p.id));
         policy::evaluate(
             &self.rules,
             self.spent_cents + inflight,
-            self.wallet.balance() - awaiting,
+            balance - at_belo,
             p.total_cents,
             p.quantity,
         )
     }
 
-    /// Vencimiento y confirmaciones se resuelven al leer: sin tareas de fondo.
+    /// Vencimientos por tiempo, sin consultar a belo.
     pub fn sweep(&mut self) {
-        self.sweep_at(belo::now());
+        self.sweep_with(belo::now(), &HashMap::new());
     }
 
-    pub fn sweep_at(&mut self, now: u64) {
+    /// Vencimientos y resultados de belo (`seen`: estado por id de cotización) se resuelven al leer.
+    pub fn sweep_with(&mut self, now: u64, seen: &HashMap<String, QuoteStatus>) {
         for i in 0..self.proposals.len() {
             let p = self.proposals[i].clone();
-            match p.status {
-                Status::AwaitingBelo => {
-                    match self.wallet.status(p.quote_id.as_deref().unwrap_or("")) {
-                        QuoteStatus::Confirmed => self.settle(i),
-                        QuoteStatus::Failed(e) => {
-                            self.close(i, Status::Rejected, "error", format!("belo falló: {e}"))
-                        }
-                        QuoteStatus::Expired => self.expire(i),
-                        QuoteStatus::AwaitingHuman if now >= p.expires_at => self.expire(i),
-                        QuoteStatus::AwaitingHuman => {}
-                    }
+            let q = p.quote_id.as_deref().and_then(|q| seen.get(q));
+            match (p.status, q) {
+                (Status::AwaitingBelo | Status::Review, Some(QuoteStatus::Confirmed)) => {
+                    self.settle(i)
                 }
-                Status::PendingHuman if now >= p.expires_at => self.expire(i),
+                (Status::AwaitingBelo | Status::Review, Some(QuoteStatus::Expired)) => {
+                    self.expire(i)
+                }
+                (Status::AwaitingBelo | Status::Review, Some(QuoteStatus::Failed(e))) => {
+                    let t = format!(
+                        "belo informó que la operación falló ({e}). No se movió plata: {} × {} para {}.",
+                        p.quantity, p.ticket_type, p.event_name
+                    );
+                    self.close(i, Status::Rejected, "error", t)
+                }
+                (Status::AwaitingBelo, Some(QuoteStatus::Unknown(e))) => {
+                    self.review(i, format!("belo respondió algo que no sabemos leer ({e})"))
+                }
+                (Status::AwaitingBelo, Some(QuoteStatus::AwaitingHuman)) if now >= p.expires_at => {
+                    self.expire(i)
+                }
+                // Sin respuesta de belo mucho después del vencimiento: no se sabe si cobró.
+                (Status::AwaitingBelo, None) if now >= p.expires_at + TTL_SECS => self.review(
+                    i,
+                    "no pudimos consultar a belo desde que venció la cotización".into(),
+                ),
+                (Status::Quoting, _) if now >= p.created_at.max(p.expires_at) + 60 => {
+                    self.review(i, "se cortó mientras se pedía la cotización a belo".into())
+                }
+                (Status::PendingHuman, _) if now >= p.expires_at => self.expire(i),
                 _ => {}
             }
         }
+    }
+
+    /// No se libera la clave exec ni el presupuesto: se sigue consultando a belo hasta saber.
+    fn review(&mut self, i: usize, why: String) {
+        let p = &self.proposals[i];
+        let t = format!(
+            "A REVISAR: {} × {} para {} ({}): {why}. Revisá en la app de belo si hay un movimiento; \
+             mientras tanto el monto sigue reservado y seguimos consultando.",
+            p.quantity,
+            p.ticket_type,
+            p.event_name,
+            usd(p.total_cents)
+        );
+        self.close(i, Status::Review, "revisar", t);
     }
 
     fn expire(&mut self, i: usize) {
@@ -230,14 +297,14 @@ impl AppState {
         self.log(kind, &agent, text);
     }
 
-    /// belo confirmó: recién acá la plata cuenta como gastada.
+    /// belo confirmó: recién acá la plata cuenta como gastada (una sola vez: la propuesta se cierra).
     fn settle(&mut self, i: usize) {
         let p = self.proposals[i].clone();
         self.spent_cents += p.total_cents;
         // ponytail: orden simulada; la real es POST /api/public/orders de FreeTicket.
         let text = format!(
-            "Compré {} × {} para {} ({}). Pagué {} = {} de tu saldo USDC en Belo (tasa simulada {} COP/USD). \
-             Por qué: {}. Confirmación {} en belo. Orden FT-SIM-{:04}. Te quedan {} de presupuesto.",
+            "Compré {} × {} para {} ({}). Pagué {} = {} de tu saldo USDC en Belo (tasa {} COP/USD). \
+             Por qué: {}. Confirmación {} en belo. Orden FT-SIM-{:04} (simulada). Te quedan {} de presupuesto.",
             p.quantity, p.ticket_type, p.event_name,
             p.starts_at.replace('T', " ").get(..16).unwrap_or(""),
             cop(p.total_cop), usd(p.total_cents), self.cop_per_usd, p.reason,
@@ -247,13 +314,40 @@ impl AppState {
         self.close(i, Status::Executed, "compra", text);
     }
 
-    /// Pide la cotización a la billetera; el destino sale de la config.
-    fn open_quote(&mut self, i: usize) {
-        let (cents, id) = (self.proposals[i].total_cents, self.proposals[i].id);
-        match self
-            .wallet
-            .quote(cents, &self.destination, &format!("belo-agent #{id}"))
-        {
+    fn idx(&self, id: u64) -> Result<usize, String> {
+        self.proposals
+            .iter()
+            .position(|p| p.id == id)
+            .ok_or_else(|| "No existe esa propuesta".into())
+    }
+
+    fn find(&self, id: u64, want: Status) -> Result<usize, String> {
+        let i = self.idx(id)?;
+        let s = self.proposals[i].status;
+        if s != want {
+            return Err(format!(
+                "La propuesta {id} está en estado {s:?}, no en {want:?}"
+            ));
+        }
+        Ok(i)
+    }
+
+    /// Lo que hace falta para cotizar en belo (solo si está en Quoting).
+    pub fn quote_args(&self, id: u64) -> Result<(i64, String, String), String> {
+        let i = self.find(id, Status::Quoting)?;
+        Ok((
+            self.proposals[i].total_cents,
+            self.destination.clone(),
+            format!("belo-agent #{id}"),
+        ))
+    }
+
+    /// Resultado de la cotización. Error claro de belo = rechazo sin plata movida.
+    pub fn attach_quote(&mut self, id: u64, r: Result<Quote, WalletError>) -> String {
+        let Ok(i) = self.find(id, Status::Quoting) else {
+            return self.result_text(id);
+        };
+        match r {
             Ok(q) => {
                 let p = &mut self.proposals[i];
                 p.status = Status::AwaitingBelo;
@@ -271,40 +365,67 @@ impl AppState {
                 let agent = p.agent.clone();
                 self.log("esperando", &agent, t);
             }
-            Err(e) => self.close(i, Status::Rejected, "error", format!("belo no cotizó: {e}")),
+            Err(e) => self.close(
+                i,
+                Status::Rejected,
+                "error",
+                format!("No se pudo cotizar en belo: {e}."),
+            ),
+        }
+        self.result_text(id)
+    }
+
+    /// Texto para el agente según cómo quedó la propuesta.
+    pub fn result_text(&self, id: u64) -> String {
+        let Ok(i) = self.idx(id) else {
+            return "No existe esa propuesta".into();
+        };
+        let p = &self.proposals[i];
+        match p.status {
+            Status::AwaitingBelo => format!("EN ESPERA DE BELO (propuesta {id}). Dentro de las reglas; falta que el usuario confirme en belo. Consultá el estado con la propuesta {id}."),
+            Status::Quoting => format!("COTIZANDO EN BELO (propuesta {id}). Consultá el estado en unos segundos."),
+            Status::PendingHuman => format!("PENDIENTE de aprobación humana (propuesta {id}). Motivo: {}", p.why_approval),
+            Status::Executed => format!("COMPRADA (propuesta {id}): {}", p.note),
+            Status::Rejected => format!("RECHAZADA (propuesta {id}): {}", p.note),
+            Status::Expired => format!("VENCIDA (propuesta {id}): {}", p.note),
+            Status::Review => format!("A REVISAR (propuesta {id}): {}", p.note),
         }
     }
 
-    /// Un agente propone. Resultado en texto para el agente; el estado queda en `proposals`.
-    pub fn submit(&mut self, agent: &str, pr: Priced, reason: String) -> String {
+    /// Un agente propone. Devuelve el texto para el agente y, si pasó las reglas, el id a cotizar en belo.
+    pub fn submit(
+        &mut self,
+        agent: &str,
+        pr: Priced,
+        reason: String,
+        balance: i64,
+    ) -> (String, Option<u64>) {
         let now = belo::now();
-        self.sweep_at(now);
+        self.sweep_with(now, &HashMap::new());
         // Reintento del agente (timeout, doble llamada): no abre una segunda cotización igual.
         if let Some(d) = self.proposals.iter().find(|p| {
-            matches!(p.status, Status::PendingHuman | Status::AwaitingBelo)
+            p.status.is_open()
                 && p.agent == agent
                 && p.event_slug == pr.event_slug
                 && p.ticket_type == pr.ticket_type
                 && p.quantity == pr.quantity
         }) {
-            return format!(
+            return (format!(
                 "YA EXISTE la propuesta {} idéntica en estado {:?}: no se creó otra. Consultá su estado.",
                 d.id, d.status
-            );
+            ), None);
         }
         let open = self
             .proposals
             .iter()
-            .filter(|p| {
-                p.agent == agent && matches!(p.status, Status::PendingHuman | Status::AwaitingBelo)
-            })
+            .filter(|p| p.agent == agent && p.status.is_open())
             .count();
         let cap = max_open_per_agent();
         if open >= cap {
-            return format!(
+            return (format!(
                 "LÍMITE: ya tenés {open} propuestas abiertas (máximo {cap}). No se creó otra. \
                  Esperá a que la persona apruebe, rechace o deje vencer alguna (15 min) y consultá con estado_compra."
-            );
+            ), None);
         }
         self.next_id += 1;
         let p = Proposal {
@@ -315,6 +436,7 @@ impl AppState {
             event_slug: pr.event_slug,
             starts_at: pr.starts_at,
             ticket_type: pr.ticket_type,
+            ticket_type_id: pr.ticket_type_id,
             quantity: pr.quantity,
             total_cop: pr.total_cop,
             total_cents: pr.total_cents,
@@ -325,9 +447,10 @@ impl AppState {
             expires_at: now + TTL_SECS,
             quote_id: None,
             approval_url: None,
+            checked_at: 0,
         };
         let id = p.id;
-        let d = self.evaluate(&p);
+        let d = self.evaluate(&p, balance);
         let i = self.proposals.len();
         self.proposals.push(p);
         let p = &self.proposals[i];
@@ -341,13 +464,8 @@ impl AppState {
         );
         match d {
             Decision::Auto => {
-                self.open_quote(i);
-                let p = &self.proposals[i];
-                if p.status == Status::AwaitingBelo {
-                    format!("EN ESPERA DE BELO (propuesta {id}). Dentro de las reglas; falta que el usuario confirme en belo. Consultá el estado con la propuesta {id}.")
-                } else {
-                    format!("RECHAZADA (propuesta {id}): {}", p.note)
-                }
+                self.proposals[i].status = Status::Quoting;
+                (self.result_text(id), Some(id))
             }
             Decision::NeedsApproval(why) => {
                 self.proposals[i].why_approval = why.clone();
@@ -356,7 +474,7 @@ impl AppState {
                     agent,
                     format!("Quiero comprar {what}. Necesito tu aprobación: {why}"),
                 );
-                format!("PENDIENTE de aprobación humana (propuesta {id}). Motivo: {why}")
+                (self.result_text(id), None)
             }
             Decision::Reject(why) => {
                 self.close(
@@ -365,43 +483,52 @@ impl AppState {
                     "rechazada",
                     format!("No compré {what}: {why}"),
                 );
-                format!("RECHAZADA por las reglas del usuario (propuesta {id}): {why}")
+                (
+                    format!("RECHAZADA por las reglas del usuario (propuesta {id}): {why}"),
+                    None,
+                )
             }
         }
     }
 
-    fn find(&self, id: u64, want: Status) -> Result<usize, String> {
-        let i = self
-            .proposals
-            .iter()
-            .position(|p| p.id == id)
-            .ok_or("No existe esa propuesta")?;
-        let s = self.proposals[i].status;
-        if s != want {
-            return Err(format!(
-                "La propuesta {id} está en estado {s:?}, no en {want:?}"
-            ));
-        }
-        Ok(i)
+    /// (slug, localidad, cantidad) de una propuesta pendiente, para releer el precio antes de aprobar.
+    pub fn pending_item(&self, id: u64) -> Result<(String, String, u32), String> {
+        let i = self.find(id, Status::PendingHuman)?;
+        let p = &self.proposals[i];
+        Ok((p.event_slug.clone(), p.ticket_type_id.clone(), p.quantity))
     }
 
-    /// El humano aprobó: se vuelven a evaluar las reglas con el estado de ahora.
-    /// Pausa, saldo y cantidad son duros; límite y presupuesto son blandos (la aprobación humana los levanta).
-    pub fn approve(&mut self, id: u64) -> Result<String, String> {
+    /// El humano aprobó. `fresh` es el precio releído de FreeTicket con la tasa de ahora:
+    /// si cambió, se rechaza. Después se vuelven a evaluar las reglas con el estado de ahora:
+    /// pausa, saldo y cantidad son duros; límite y presupuesto son blandos (la aprobación los levanta).
+    pub fn approve(
+        &mut self,
+        id: u64,
+        balance: i64,
+        fresh: &Priced,
+    ) -> Result<(String, Option<u64>), String> {
         self.sweep();
         let i = self.find(id, Status::PendingHuman)?;
-        if let Decision::Reject(why) = self.evaluate(&self.proposals[i]) {
+        let p = &self.proposals[i];
+        if fresh.total_cop != p.total_cop || fresh.total_cents != p.total_cents {
+            let t = format!(
+                "La aprobaste, pero el precio cambió desde la propuesta: antes {} = {}, ahora {} = {} \
+                 (tasa {} COP/USD). No se compró nada; pedile al agente una propuesta nueva.",
+                cop(p.total_cop), usd(p.total_cents), cop(fresh.total_cop), usd(fresh.total_cents), self.cop_per_usd
+            );
+            self.close(i, Status::Rejected, "rechazada", t.clone());
+            return Ok((t, None));
+        }
+        if let Decision::Reject(why) = self.evaluate(&self.proposals[i], balance) {
             let t = format!("La aprobaste, pero ya no se puede comprar: {why}");
             self.close(i, Status::Rejected, "rechazada", t.clone());
-            return Ok(t);
+            return Ok((t, None));
         }
-        self.open_quote(i);
-        let p = &self.proposals[i];
-        Ok(if p.status == Status::AwaitingBelo {
-            format!("Aprobaste la propuesta {id}: falta tu confirmación en belo.")
-        } else {
-            p.note.clone()
-        })
+        self.proposals[i].status = Status::Quoting;
+        Ok((
+            format!("Aprobaste la propuesta {id}: se está cotizando en belo."),
+            Some(id),
+        ))
     }
 
     pub fn reject(&mut self, id: u64) -> Result<String, String> {
@@ -422,8 +549,21 @@ impl AppState {
         let i = self.find(id, Status::AwaitingBelo)?;
         let q = self.proposals[i].quote_id.clone().unwrap_or_default();
         self.wallet.confirm_sim(&q)?;
-        self.sweep();
+        self.settle(i);
         Ok(self.proposals[i].note.clone())
+    }
+
+    /// Cotizaciones a consultar en belo ahora (y se marca la consulta para no repetirla enseguida).
+    pub fn to_poll(&mut self, now: u64, every: u64) -> Vec<String> {
+        self.proposals
+            .iter_mut()
+            .filter(|p| matches!(p.status, Status::AwaitingBelo | Status::Review))
+            .filter(|p| now >= p.checked_at + every)
+            .filter_map(|p| {
+                p.checked_at = now;
+                p.quote_id.clone()
+            })
+            .collect()
     }
 
     pub fn status_of(&self, id: u64) -> String {
@@ -435,8 +575,7 @@ impl AppState {
     }
 
     /// Consulta para agentes externos.
-    pub fn status(&mut self, id: u64) -> Option<Value> {
-        self.sweep();
+    pub fn status(&self, id: u64) -> Option<Value> {
         self.proposals.iter().find(|p| p.id == id).map(|p| {
             json!({
                 "id": p.id, "agent": p.agent, "status": p.status, "note": p.note,
@@ -470,7 +609,18 @@ pub fn config_check() -> Result<(), String> {
     )?;
     match std::env::var("BELO_MODE").as_deref() {
         Ok("sim") | Err(_) => Ok(()),
-        Ok("real") => Err("BELO_MODE=real todavía no está implementado: usá BELO_MODE=sim".into()),
+        Ok("real") => {
+            crate::belo_real::check_key()?;
+            match var("BELO_DESTINATION") {
+                None => {
+                    Err("BELO_MODE=real necesita BELO_DESTINATION (el belotag que cobra)".into())
+                }
+                Some(d) if d.starts_with("sim-") => {
+                    Err("BELO_DESTINATION sigue siendo el simulado".into())
+                }
+                Some(_) => Ok(()),
+            }
+        }
         Ok(m) => Err(format!("BELO_MODE desconocido: {m} (sim|real)")),
     }
 }
@@ -520,6 +670,7 @@ pub async fn price(
         event_slug: slug.into(),
         starts_at: date["startsAt"].as_str().unwrap_or("").into(),
         ticket_type: tt["name"].as_str().unwrap_or("").into(),
+        ticket_type_id: tt_id.into(),
         quantity: qty,
         total_cop,
         total_cents: cop_to_cents(total_cop, cop_per_usd),
@@ -542,10 +693,37 @@ fn check_slug(s: &str) -> Result<(), String> {
     }
 }
 
+/// Le pregunta a belo por las operaciones vivas y aplica lo que contestó (sin estado tomado durante la red).
+pub async fn refresh(c: &Ctx) {
+    let now = belo::now();
+    let every = if c.wallet.is_sim() { 0 } else { POLL_SECS };
+    let ids = c
+        .store
+        .with(|s| s.to_poll(now, every))
+        .await
+        .unwrap_or_default();
+    let mut seen = HashMap::new();
+    for q in ids {
+        if let Ok(st) = c.wallet.status(&c.store, &q).await {
+            seen.insert(q, st);
+        }
+    }
+    let _ = c.store.with(|s| s.sweep_with(now, &seen)).await;
+}
+
+/// Cotiza en belo una propuesta que quedó en Quoting. Una sola vez por propuesta (clave exec).
+pub async fn quote_step(c: &Ctx, id: u64) -> Result<String, String> {
+    if !c.store.claim_exec(&format!("quote:{id}")).await? {
+        return Ok(format!("La propuesta {id} ya se está cotizando en belo."));
+    }
+    let (cents, dest, memo) = c.store.with(|s| s.quote_args(id)).await??;
+    let r = c.wallet.quote(&c.store, cents, &dest, &memo).await;
+    c.store.with(|s| s.attach_quote(id, r)).await
+}
+
 /// Punto de entrada común (chat del panel o MCP): el precio sale del servidor, después las reglas.
 pub async fn propose(
-    st: &Store,
-    http: &reqwest::Client,
+    c: &Ctx,
     agent: &str,
     slug: &str,
     tt_id: &str,
@@ -554,19 +732,54 @@ pub async fn propose(
 ) -> Result<String, String> {
     check_slug(slug)?;
     let qty = parse_qty(qty)?;
-    let rate = st.with(|s| s.cop_per_usd).await?;
-    let pr = price(http, rate, slug, tt_id, qty).await?; // sin estado tomado durante la red
-    st.with(|s| s.submit(agent, pr, reason.to_string())).await
+    refresh(c).await;
+    let rate = c.store.with(|s| s.cop_per_usd).await?;
+    let pr = price(http(), rate, slug, tt_id, qty).await?;
+    let bal = c
+        .wallet
+        .balance(&c.store)
+        .await
+        .map_err(|e| e.to_string())?;
+    let (text, quote) = c
+        .store
+        .with(|s| s.submit(agent, pr, reason.to_string(), bal))
+        .await?;
+    match quote {
+        Some(id) => quote_step(c, id).await,
+        None => Ok(text),
+    }
 }
 
-pub async fn status(st: &Store, id: u64) -> Result<Value, String> {
-    st.with(|s| s.status(id))
+/// Aprobación del panel: relee precio y tasa, re-evalúa las reglas y recién ahí cotiza en belo.
+pub async fn approve(c: &Ctx, id: u64) -> Result<String, String> {
+    refresh(c).await;
+    let (slug, tt, qty) = c.store.with(|s| s.pending_item(id)).await??;
+    let rate = c.store.with(|s| s.cop_per_usd).await?;
+    let fresh = price(http(), rate, &slug, &tt, qty).await.map_err(|e| {
+        format!("No se pudo releer el precio en FreeTicket ({e}); la propuesta sigue pendiente.")
+    })?;
+    let bal = c
+        .wallet
+        .balance(&c.store)
+        .await
+        .map_err(|e| e.to_string())?;
+    let (text, quote) = c.store.with(|s| s.approve(id, bal, &fresh)).await??;
+    match quote {
+        Some(id) => quote_step(c, id).await,
+        None => Ok(text),
+    }
+}
+
+pub async fn status(c: &Ctx, id: u64) -> Result<Value, String> {
+    refresh(c).await;
+    c.store
+        .with(|s| s.status(id))
         .await?
         .ok_or_else(|| "No existe esa propuesta".into())
 }
 
-pub async fn rules(st: &Store) -> Result<Value, String> {
-    st.with(|s| s.rules_json()).await
+pub async fn rules(c: &Ctx) -> Result<Value, String> {
+    c.store.with(|s| s.rules_json()).await
 }
 
 pub async fn search_events(http: &reqwest::Client, q: &str, city: &str) -> Result<Value, String> {
@@ -581,6 +794,9 @@ pub async fn availability(http: &reqwest::Client, slug: &str) -> Result<Value, S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::belo::{AnyWallet, BeloWallet, FakeBelo};
+    use crate::store::Store;
+    use std::sync::Arc;
 
     #[test]
     fn slug_rejects_traversal() {
@@ -608,6 +824,7 @@ mod tests {
             event_slug: "show".into(),
             starts_at: "2026-12-01T20:00:00".into(),
             ticket_type: "General".into(),
+            ticket_type_id: "tt".into(),
             quantity: 1,
             total_cop: cents * 40,
             total_cents: cents,
@@ -621,10 +838,37 @@ mod tests {
         }
     }
 
+    const BAL: i64 = 15_000;
+
+    /// Cotización simulada en el mismo estado (lo que hace `quote_step` sin red).
+    fn quote_now(s: &mut AppState, q: Option<u64>, text: String) -> String {
+        match q {
+            Some(id) => {
+                let (cents, dest, memo) = s.quote_args(id).unwrap();
+                let r = s
+                    .wallet
+                    .quote(cents, &dest, &memo)
+                    .map_err(WalletError::Rejected);
+                s.attach_quote(id, r)
+            }
+            None => text,
+        }
+    }
+
+    fn submit(s: &mut AppState, agent: &str, pr: Priced) -> String {
+        let (text, q) = s.submit(agent, pr, "x".into(), BAL);
+        quote_now(s, q, text)
+    }
+
+    fn approve(s: &mut AppState, id: u64, fresh: Priced) -> String {
+        let (text, q) = s.approve(id, BAL, &fresh).unwrap();
+        quote_now(s, q, text)
+    }
+
     #[test]
     fn auto_waits_for_belo_then_spends_once() {
         let mut s = state();
-        let r = s.submit("Grok", priced(2_000), "x".into());
+        let r = submit(&mut s, "Grok", priced(2_000));
         assert!(r.starts_with("EN ESPERA"), "{r}");
         assert_eq!(s.proposals[0].status, Status::AwaitingBelo);
         assert_eq!(s.proposals[0].agent, "Grok");
@@ -633,18 +877,25 @@ mod tests {
         assert_eq!(s.proposals[0].status, Status::Executed);
         assert_eq!(s.spent_cents, 2_000);
         assert_eq!(s.wallet.balance(), 13_000);
-        s.sweep();
-        assert_eq!(s.spent_cents, 2_000);
+        let seen = HashMap::from([(
+            s.proposals[0].quote_id.clone().unwrap(),
+            QuoteStatus::Confirmed,
+        )]);
+        s.sweep_with(belo::now(), &seen);
+        assert_eq!(
+            s.spent_cents, 2_000,
+            "un Confirmed repetido no suma dos veces"
+        );
         assert!(s.confirm(1).is_err());
     }
 
     #[test]
     fn approve_reevaluates_when_paused() {
         let mut s = state();
-        s.submit("Claude (panel)", priced(5_000), "x".into());
+        submit(&mut s, PANEL_AGENT, priced(5_000));
         assert_eq!(s.proposals[0].status, Status::PendingHuman);
         s.rules.paused = true;
-        let msg = s.approve(1).unwrap();
+        let msg = approve(&mut s, 1, priced(5_000));
         assert_eq!(s.proposals[0].status, Status::Rejected, "{msg}");
         assert!(s.proposals[0].quote_id.is_none());
     }
@@ -652,48 +903,129 @@ mod tests {
     #[test]
     fn approve_goes_to_belo_when_still_valid() {
         let mut s = state();
-        s.submit("Grok", priced(5_000), "x".into());
-        s.approve(1).unwrap();
+        submit(&mut s, "Grok", priced(5_000));
+        approve(&mut s, 1, priced(5_000));
         assert_eq!(s.proposals[0].status, Status::AwaitingBelo);
         assert!(s.proposals[0].quote_id.is_some());
+    }
+
+    #[test]
+    fn approve_rejects_if_price_or_rate_changed() {
+        let mut s = state();
+        submit(&mut s, "Grok", priced(5_000));
+        let mut fresh = priced(5_000);
+        fresh.total_cop += 1_000; // subió en FreeTicket
+        let msg = approve(&mut s, 1, fresh);
+        assert_eq!(s.proposals[0].status, Status::Rejected);
+        assert!(
+            msg.contains("precio cambió")
+                && msg.contains("200.000 COP")
+                && msg.contains("201.000 COP"),
+            "{msg}"
+        );
+        // misma plata en COP, otra tasa → otros centavos
+        submit(&mut s, "Grok", priced_tt(5_000, 2));
+        let fresh = Priced {
+            total_cents: 5_100,
+            ..priced_tt(5_000, 2)
+        };
+        approve(&mut s, 2, fresh);
+        assert_eq!(s.proposals[1].status, Status::Rejected);
+        assert!(s.proposals[1].quote_id.is_none());
     }
 
     #[test]
     fn budget_counts_pending_and_awaiting() {
         let mut s = state();
         for n in 0..3 {
-            s.submit("a", priced_tt(3_000, n), "x".into()); // 9.000 esperando belo, spent = 0
+            submit(&mut s, "a", priced_tt(3_000, n)); // 9.000 esperando belo, spent = 0
         }
-        s.submit("b", priced_tt(2_000, 9), "x".into()); // 11.000 > 10.000
+        submit(&mut s, "b", priced_tt(2_000, 9)); // 11.000 > 10.000
         assert_eq!(s.proposals[3].status, Status::PendingHuman);
         assert!(s.proposals[3].why_approval.contains("presupuesto"));
         // lo pendiente también cuenta
-        s.submit("b", priced_tt(500, 8), "x".into());
+        submit(&mut s, "b", priced_tt(500, 8));
         assert_eq!(s.proposals[4].status, Status::PendingHuman);
     }
 
     #[test]
     fn expiry_is_lazy() {
         let mut s = state();
-        s.submit("a", priced(5_000), "x".into()); // PendingHuman
-        s.submit("a", priced_tt(1_000, 7), "x".into()); // AwaitingBelo
+        submit(&mut s, "a", priced(5_000)); // PendingHuman
+        submit(&mut s, "a", priced_tt(1_000, 7)); // AwaitingBelo
+        let q = s.proposals[1].quote_id.clone().unwrap();
         let later = belo::now() + TTL_SECS + 1;
-        s.sweep_at(later);
+        s.sweep_with(later, &HashMap::from([(q, QuoteStatus::AwaitingHuman)]));
         assert_eq!(s.proposals[0].status, Status::Expired);
         assert_eq!(s.proposals[1].status, Status::Expired);
-        assert!(s.approve(1).is_err());
+        assert!(s.approve(1, BAL, &priced(5_000)).is_err());
         assert_eq!(s.inflight(None), (0, 0)); // liberan presupuesto
         assert_eq!(s.spent_cents, 0);
     }
 
     #[test]
+    fn settling_never_expires_and_unknown_goes_to_review() {
+        let mut s = state();
+        submit(&mut s, "a", priced(1_000));
+        submit(&mut s, "b", priced(1_000));
+        let q1 = s.proposals[0].quote_id.clone().unwrap();
+        let q2 = s.proposals[1].quote_id.clone().unwrap();
+        let later = belo::now() + TTL_SECS + 1;
+        s.sweep_with(
+            later,
+            &HashMap::from([
+                (q1.clone(), QuoteStatus::Settling),
+                (q2.clone(), QuoteStatus::Unknown("x".into())),
+            ]),
+        );
+        assert_eq!(
+            s.proposals[0].status,
+            Status::AwaitingBelo,
+            "la plata se está moviendo"
+        );
+        assert_eq!(s.proposals[1].status, Status::Review);
+        assert!(s.proposals[1].note.contains("A REVISAR"));
+        assert_eq!(
+            s.inflight(None).0,
+            2_000,
+            "lo que está a revisar sigue reservado"
+        );
+        // a revisar se sigue consultando; si belo confirma, cuenta una vez
+        assert!(s.to_poll(later, 0).contains(&q2));
+        s.sweep_with(later, &HashMap::from([(q2, QuoteStatus::Confirmed)]));
+        assert_eq!(s.proposals[1].status, Status::Executed);
+        assert_eq!(s.spent_cents, 1_000);
+        // belo dice failed: rechazada, sin gasto
+        s.sweep_with(
+            later,
+            &HashMap::from([(q1, QuoteStatus::Failed("rechazada".into()))]),
+        );
+        assert_eq!(s.proposals[0].status, Status::Rejected);
+        assert_eq!(s.spent_cents, 1_000);
+    }
+
+    #[test]
+    fn lost_contact_with_belo_goes_to_review_not_rejected() {
+        let mut s = state();
+        submit(&mut s, "a", priced(1_000));
+        let much_later = belo::now() + 2 * TTL_SECS + 1;
+        s.sweep_with(much_later, &HashMap::new());
+        assert_eq!(s.proposals[0].status, Status::Review);
+        // y una cotización que se cortó a mitad de camino también
+        s.submit("b", priced_tt(1_000, 3), "x".into(), BAL);
+        assert_eq!(s.proposals[1].status, Status::Quoting);
+        s.sweep_with(much_later + TTL_SECS + 61, &HashMap::new());
+        assert_eq!(s.proposals[1].status, Status::Review);
+    }
+
+    #[test]
     fn duplicate_open_proposal_is_not_created_twice() {
         let mut s = state();
-        s.submit("Grok", priced(2_000), "x".into());
-        let r = s.submit("Grok", priced(2_000), "retry".into());
+        submit(&mut s, "Grok", priced(2_000));
+        let r = submit(&mut s, "Grok", priced(2_000));
         assert!(r.starts_with("YA EXISTE"), "{r}");
         assert_eq!(s.proposals.len(), 1);
-        s.submit("Otro", priced(2_000), "x".into()); // otro agente: propuesta propia
+        submit(&mut s, "Otro", priced(2_000)); // otro agente: propuesta propia
         assert_eq!(s.proposals.len(), 2);
     }
 
@@ -701,27 +1033,25 @@ mod tests {
     fn open_proposals_are_capped_per_agent() {
         let mut s = state();
         for n in 0..3 {
-            s.submit("Grok", priced_tt(5_000, n), "x".into()); // pendientes
+            submit(&mut s, "Grok", priced_tt(5_000, n)); // pendientes
         }
-        let r = s.submit("Grok", priced_tt(5_000, 9), "x".into());
+        let r = submit(&mut s, "Grok", priced_tt(5_000, 9));
         assert!(r.starts_with("LÍMITE"), "{r}");
         assert_eq!(s.proposals.len(), 3);
-        s.submit("Otro", priced_tt(5_000, 9), "x".into()); // el tope es por agente
+        submit(&mut s, "Otro", priced_tt(5_000, 9)); // el tope es por agente
         assert_eq!(s.proposals.len(), 4);
         s.reject(1).unwrap(); // al cerrar una, libera lugar
-        assert!(!s
-            .submit("Grok", priced_tt(5_000, 9), "x".into())
-            .starts_with("LÍMITE"));
+        assert!(!submit(&mut s, "Grok", priced_tt(5_000, 9)).starts_with("LÍMITE"));
     }
 
     #[test]
     fn state_stays_bounded() {
         let mut s = state();
         for n in 0..1_000 {
-            s.submit(&format!("a{n}"), priced(0), "x".repeat(300)); // rechazadas
+            s.submit(&format!("a{n}"), priced(0), "x".repeat(300), BAL); // rechazadas
             s.prune();
         }
-        s.submit("vivo", priced(5_000), "x".into()); // abierta: nunca se poda
+        submit(&mut s, "vivo", priced(5_000)); // abierta: nunca se poda
         s.prune();
         assert_eq!(s.proposals.len(), MAX_CLOSED + 1);
         assert!(s.log.len() <= MAX_LOG);
@@ -740,12 +1070,80 @@ mod tests {
     #[test]
     fn rejects_non_positive_amount_and_qty() {
         let mut s = state();
-        let r = s.submit("a", priced(0), "x".into());
+        let r = submit(&mut s, "a", priced(0));
         assert!(r.starts_with("RECHAZADA"), "{r}");
         assert_eq!(s.proposals[0].status, Status::Rejected);
         assert!(parse_qty(&json!(0)).is_err());
         assert!(parse_qty(&json!(-1)).is_err());
         assert!(parse_qty(&json!(4_294_967_297u64)).is_err()); // no se trunca a 1
         assert_eq!(parse_qty(&json!(2)).unwrap(), 2);
+    }
+
+    /// De punta a punta contra el belo falso: cotiza, la persona aprueba en belo, se gasta una vez.
+    #[tokio::test]
+    async fn end_to_end_with_fake_belo() {
+        let mut st = state();
+        st.rules.auto_approve_max_cents = 5_000;
+        let c = Ctx {
+            store: Arc::new(Store::mem(st)),
+            wallet: Arc::new(AnyWallet::Fake(BeloWallet::new(
+                FakeBelo::with_usdc("150.00"),
+                "USDC",
+                "BELOTAG",
+            ))),
+            admin_token: None,
+            agents: Arc::new(vec![]),
+            on_vercel: false,
+        };
+        let bal = c.wallet.balance(&c.store).await.unwrap();
+        let (_, q) = c
+            .store
+            .with(|s| s.submit("Grok", priced(2_000), "x".into(), bal))
+            .await
+            .unwrap();
+        let r = quote_step(&c, q.unwrap()).await.unwrap();
+        assert!(r.starts_with("EN ESPERA"), "{r}");
+        // un segundo intento de cotizar la misma propuesta no abre otra operación en belo
+        assert!(quote_step(&c, 1)
+            .await
+            .unwrap()
+            .contains("ya se está cotizando"));
+        let (qid, url) = c
+            .store
+            .with(|s| {
+                (
+                    s.proposals[0].quote_id.clone().unwrap(),
+                    s.proposals[0].approval_url.clone(),
+                )
+            })
+            .await
+            .unwrap();
+        assert!(url.unwrap().starts_with("https://"));
+        let AnyWallet::Fake(f) = &*c.wallet else {
+            unreachable!()
+        };
+        f.api.set(&qid, "success", Some("approved"));
+        refresh(&c).await;
+        let (status, spent) = c
+            .store
+            .with(|s| (s.proposals[0].status, s.spent_cents))
+            .await
+            .unwrap();
+        assert_eq!((status, spent), (Status::Executed, 2_000));
+        // belo sin permiso «Operar»: se rechaza con el motivo y sin gasto
+        f.api
+            .s
+            .lock()
+            .unwrap()
+            .fail
+            .insert("belo_preview_transfer".into(), WalletError::NoPermission);
+        let (_, q) = c
+            .store
+            .with(|s| s.submit("Grok", priced_tt(1_000, 5), "x".into(), bal))
+            .await
+            .unwrap();
+        let r = quote_step(&c, q.unwrap()).await.unwrap();
+        assert!(r.starts_with("RECHAZADA") && r.contains("Operar"), "{r}");
+        assert_eq!(c.store.with(|s| s.spent_cents).await.unwrap(), 2_000);
     }
 }

@@ -33,18 +33,20 @@
   .compra { color:var(--ok); } .pendiente { color:var(--warn); } .rechazada, .error { color:var(--bad); } .reglas { color:var(--mut); }
   .card.expired, .card.rejected { opacity:.5; }
   .awaiting_belo { color:var(--acc); } .pending_human { color:var(--warn); } .executed { color:var(--ok); } .expired { color:var(--mut); } .rejected { color:var(--bad); }
-  .esperando { color:var(--acc); } .vencida { color:var(--mut); }
+  .esperando, .quoting { color:var(--acc); } .review, .revisar { color:var(--warn); } .vencida { color:var(--mut); }
   .chips button { margin:0 6px 6px 0; font-size:13px; padding:6px 10px; }
   @media (max-width: 1000px) { main { grid-template-columns:1fr; height:auto; } }
 </style>
 </head>
 <body>
-<header><b>Belo Agent</b><span>Saldo Belo simulado · catálogo real de FreeTicket</span></header>
+<header><b>Belo Agent</b><span>Reglas y control humano sobre belo · catálogo real de FreeTicket</span></header>
 <main>
   <section>
     <h2>Billetera Belo</h2>
     <div class="big" id="bal">—</div>
     <div class="mut">USDC disponible · <span id="rate"></span></div>
+    <div id="werr" class="error" hidden><span></span></div>
+    <div class="row"><a id="connect" href="/api/belo/connect" hidden>Conectar belo</a></div>
     <div class="bar"><i id="used"></i></div>
     <div class="mut" id="spent"></div>
 
