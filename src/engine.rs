@@ -84,6 +84,12 @@ pub struct Proposal {
     /// Última vez que se le preguntó a belo por esta operación.
     #[serde(default)]
     pub checked_at: u64,
+    /// belo confirmó el pago y falta emitir la entrada real en FreeTicket.
+    #[serde(default)]
+    pub ft_due: bool,
+    /// Id de la venta en FreeTicket (entrada real emitida).
+    #[serde(default)]
+    pub ft_sale: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -105,6 +111,9 @@ pub struct AppState {
     #[serde(skip)]
     pub destination: String,
     pub spent_cents: i64,
+    /// Lo cobrado en 30 días según belo (última lectura). None = todavía no se pudo leer.
+    #[serde(default)]
+    pub income_cents: Option<i64>,
     pub proposals: Vec<Proposal>,
     pub log: Vec<LogEntry>,
     pub next_id: u64,
@@ -135,6 +144,7 @@ impl AppState {
             cop_per_usd,
             destination,
             spent_cents: 0,
+            income_cents: None,
             proposals: vec![],
             log: vec![],
             next_id: 0,
@@ -160,6 +170,7 @@ impl AppState {
                 auto_approve_max_cents: 3_000,
                 max_tickets: 4,
                 paused: false,
+                fun_pct: 0,
             },
             SimWallet::new(15_000),
             4_000,
@@ -211,10 +222,19 @@ impl AppState {
     }
 
     /// `balance` = saldo que informó la billetera (sin descontar lo reservado).
+    /// Presupuesto vigente: fijo, o el saldo de entretenimiento si la regla usa % de ingresos.
+    pub fn budget(&self) -> i64 {
+        policy::budget(&self.rules, self.income_cents)
+    }
+
     fn evaluate(&self, p: &Proposal, balance: i64) -> Decision {
         let (inflight, at_belo) = self.inflight(Some(p.id));
+        let rules = policy::Rules {
+            budget_cents: self.budget(),
+            ..self.rules.clone()
+        };
         policy::evaluate(
-            &self.rules,
+            &rules,
             self.spent_cents + inflight,
             balance - at_belo,
             p.total_cents,
@@ -319,18 +339,44 @@ impl AppState {
         } else {
             String::new()
         };
-        // ponytail: orden simulada; la real es POST /api/public/orders de FreeTicket.
+        let real = freeticket::b2b();
+        let order = match &real {
+            Some(b) => format!(
+                "La entrada se emite en FreeTicket y llega a {}.",
+                b.buyer_email
+            ),
+            None => format!(
+                "La orden de FreeTicket es simulada (FT-SIM-{:04}): no se emitió una entrada real.",
+                p.id
+            ),
+        };
+        self.proposals[i].ft_due = real.is_some();
         let text = format!(
             "Pagué {} = {} de tu saldo USDC en belo por {} × {} para {} ({}) (tasa {} COP/USD).{diff} \
-             Por qué: {}. Confirmación {} en belo. La orden de FreeTicket es simulada (FT-SIM-{:04}): \
-             no se emitió una entrada real. Te quedan {} de presupuesto.",
+             Por qué: {}. Confirmación {} en belo. {order} Te quedan {} de presupuesto.",
             cop(p.total_cop), usd(paid), p.quantity, p.ticket_type, p.event_name,
             p.starts_at.replace('T', " ").get(..16).unwrap_or(""),
             self.cop_per_usd, p.reason,
-            p.quote_id.as_deref().unwrap_or("?"), p.id,
-            usd(self.rules.budget_cents - self.spent_cents),
+            p.quote_id.as_deref().unwrap_or("?"),
+            usd(self.budget() - self.spent_cents),
         );
         self.close(i, Status::Executed, "compra", text);
+    }
+
+    pub fn attach_sale(&mut self, id: u64, r: Result<String, String>) {
+        let Ok(i) = self.idx(id) else { return };
+        let agent = self.proposals[i].agent.clone();
+        match r {
+            Ok(sale) => {
+                self.proposals[i].ft_sale = Some(sale.clone());
+                self.log("compra", &agent, format!("Entrada emitida en FreeTicket (venta {sale}). El QR llega por correo."));
+            }
+            Err(e) => self.log(
+                "error",
+                &agent,
+                format!("belo ya cobró la propuesta {id} pero FreeTicket no emitió la entrada ({e}). No se reintenta sola: revisala con el organizador."),
+            ),
+        }
     }
 
     fn idx(&self, id: u64) -> Result<usize, String> {
@@ -511,6 +557,8 @@ impl AppState {
             quote_id: None,
             approval_url: None,
             checked_at: 0,
+            ft_due: false,
+            ft_sale: None,
         };
         let id = p.id;
         let d = self.evaluate(&p, balance);
@@ -659,7 +707,11 @@ impl AppState {
 
     pub fn rules_json(&self) -> Value {
         json!({
-            "budget": usd(self.rules.budget_cents),
+            "budget": usd(self.budget()),
+            "fixed_budget": usd(self.rules.budget_cents),
+            "fun_pct": self.rules.fun_pct,
+            "income_30d": self.income_cents.map(usd),
+            "cop_per_usd": self.cop_per_usd,
             "spent": usd(self.spent_cents),
             "auto_approve_max": usd(self.rules.auto_approve_max_cents),
             "max_tickets": self.rules.max_tickets,
@@ -777,6 +829,54 @@ pub async fn refresh(c: &Ctx) {
         }
     }
     let _ = c.store.with(|s| s.sweep_with(now, &seen)).await;
+    if let Some(b) = freeticket::b2b() {
+        issue_tickets(c, http(), &b).await;
+    }
+}
+
+/// Pagos confirmados por belo → entrada real en FreeTicket. Se intenta UNA sola vez por propuesta
+/// (se baja `ft_due` antes de llamar y hay clave exec): nunca se emite dos veces la misma compra.
+/// Si falla, la plata ya salió: queda escrito para resolverlo a mano, sin reintentos automáticos.
+async fn issue_tickets(c: &Ctx, http: &reqwest::Client, b2b: &freeticket::B2b) {
+    let due: Vec<(u64, String, u32, String)> = c
+        .store
+        .with(|s| {
+            s.proposals
+                .iter_mut()
+                .filter(|p| p.ft_due)
+                .map(|p| {
+                    p.ft_due = false;
+                    let tx = p.quote_id.clone().unwrap_or_default();
+                    (p.id, p.ticket_type_id.clone(), p.quantity, tx)
+                })
+                .collect()
+        })
+        .await
+        .unwrap_or_default();
+    for (id, tt, qty, tx) in due {
+        if !c
+            .store
+            .claim_exec(&format!("ft-sale:{id}"))
+            .await
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let notes = format!("Pagado con belo (transacción {tx}) por belo-agent, propuesta {id}");
+        let r = freeticket::issue_sale(http, b2b, &tt, qty, &notes).await;
+        let _ = c.store.with(|s| s.attach_sale(id, r)).await;
+    }
+}
+
+/// Relee lo cobrado en 30 días (solo si la regla lo usa). Si belo no responde, queda la última lectura;
+/// sin ninguna lectura, `policy::budget` usa el presupuesto fijo.
+pub async fn refresh_income(c: &Ctx) {
+    if c.store.with(|s| s.rules.fun_pct).await.unwrap_or(0) == 0 {
+        return;
+    }
+    if let Ok(i) = c.wallet.income_30d().await {
+        let _ = c.store.with(|s| s.income_cents = Some(i)).await;
+    }
 }
 
 /// Cotiza en belo una propuesta que quedó en Quoting. Una sola vez por propuesta (clave exec).
@@ -806,6 +906,7 @@ pub async fn propose(
     check_slug(slug)?;
     let qty = parse_qty(qty)?;
     refresh(c).await;
+    refresh_income(c).await;
     let rate = c.store.with(|s| s.cop_per_usd).await?;
     let pr = price(http(), rate, slug, tt_id, qty).await?;
     let bal = c
@@ -826,6 +927,7 @@ pub async fn propose(
 /// Aprobación del panel: relee precio y tasa, re-evalúa las reglas y recién ahí cotiza en belo.
 pub async fn approve(c: &Ctx, id: u64) -> Result<String, String> {
     refresh(c).await;
+    refresh_income(c).await;
     let (slug, tt, qty) = c.store.with(|s| s.pending_item(id)).await??;
     let rate = c.store.with(|s| s.cop_per_usd).await?;
     let fresh = price(http(), rate, &slug, &tt, qty).await.map_err(|e| {
@@ -880,6 +982,7 @@ mod tests {
     fn state() -> AppState {
         AppState::new(
             policy::Rules {
+                fun_pct: 0,
                 budget_cents: 10_000,
                 auto_approve_max_cents: 3_000,
                 max_tickets: 4,
@@ -1199,6 +1302,59 @@ mod tests {
     }
 
     /// De punta a punta contra el belo falso: cotiza, la persona aprueba en belo, se gasta una vez.
+    #[tokio::test]
+    async fn paid_purchase_issues_one_real_ticket_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        static HITS: AtomicUsize = AtomicUsize::new(0);
+        let app = axum::Router::new().route(
+            "/api/v1/sales",
+            axum::routing::post(
+                |h: axum::http::HeaderMap, b: axum::Json<Value>| async move {
+                    HITS.fetch_add(1, SeqCst);
+                    assert_eq!(h["authorization"], "Bearer ft_test");
+                    assert_eq!(b["comp"], false);
+                    assert_eq!(b["items"][0]["ticketTypeId"], "tt");
+                    axum::Json(json!({"data": {"id": "sale-42"}}))
+                },
+            ),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await });
+        let b2b = freeticket::B2b {
+            base,
+            key: "ft_test".into(),
+            workspace: None,
+            buyer_name: "Ana".into(),
+            buyer_email: "ana@example.com".into(),
+        };
+        let c = Ctx {
+            store: Arc::new(Store::mem(state())),
+            wallet: Arc::new(AnyWallet::Sim),
+            admin_token: None,
+            agents: Arc::new(vec![]),
+            on_vercel: false,
+        };
+        c.store
+            .with(|s| {
+                s.submit("Grok", priced(2_000), "x".into(), 15_000);
+                s.proposals[0].ft_due = true; // belo confirmó el pago
+            })
+            .await
+            .unwrap();
+        // CI fuerza un proxy inexistente para cortar la red; el FreeTicket falso es local
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        issue_tickets(&c, &http, &b2b).await;
+        issue_tickets(&c, &http, &b2b).await; // refrescos repetidos no emiten otra
+        assert_eq!(HITS.load(SeqCst), 1);
+        let sale = c
+            .store
+            .with(|s| s.proposals[0].ft_sale.clone())
+            .await
+            .unwrap();
+        assert_eq!(sale.as_deref(), Some("sale-42"));
+    }
+
     #[tokio::test]
     async fn end_to_end_with_fake_belo() {
         let mut st = state();

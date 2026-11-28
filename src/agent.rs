@@ -142,9 +142,9 @@ async fn run_tool(
                     json!({
                     "saldo_belo": saldo,
                     "tasa_cop_por_usd": st.cop_per_usd,
-                    "presupuesto": usd(st.rules.budget_cents),
+                    "presupuesto": usd(st.budget()),
                     "gastado": usd(st.spent_cents),
-                    "queda": usd(st.rules.budget_cents - st.spent_cents),
+                    "queda": usd(st.budget() - st.spent_cents),
                     "compra_sin_preguntar_hasta": usd(st.rules.auto_approve_max_cents),
                     "max_entradas_por_compra": st.rules.max_tickets,
                     "pausado": st.rules.paused,

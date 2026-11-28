@@ -52,7 +52,9 @@
 
     <h2 style="margin-top:24px">Tus reglas</h2>
     <form id="rules">
-      <label>Presupuesto del mes (USD)</label><input type="number" step="0.01" min="0" name="budget">
+      <label>Saldo de entretenimiento: % de lo que cobraste en 30 días (0 = usar presupuesto fijo)</label><input type="number" min="0" max="100" name="pct">
+      <div class="mut" id="fun"></div>
+      <label>Presupuesto fijo del mes (USD)</label><input type="number" step="0.01" min="0" name="budget">
       <label>Comprar sin preguntarme hasta (USD)</label><input type="number" step="0.01" min="0" name="auto">
       <label>Máximo de entradas por compra</label><input type="number" min="1" name="max">
       <label><input type="checkbox" name="paused"> Pausar al agente (no gasta nada)</label>

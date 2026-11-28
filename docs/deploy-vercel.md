@@ -17,7 +17,9 @@ Nada de esto lo ejecuta el repo: crea recursos en tu cuenta. El código ya queda
    | `BELO_DESTINATION` | Destino fijo del pago (con `real`: el belotag que cobra). |
    | `BELO_TOKEN_KEY` | Solo con `real`: clave para cifrar el token de belo en Upstash. `openssl rand -base64 32`. Si cambia, hay que volver a conectar belo. |
    | `BELO_DESTINATION_TYPE`, `BELO_CURRENCY` | Opcionales con `real` (default `BELOTAG`, `USDC`). |
-   | `COP_PER_USD`, `FREETICKET_API` | Opcionales. |
+   | `FT_API_KEY`, `FT_BUYER_NAME`, `FT_BUYER_EMAIL` | Solo con `real`: emiten la entrada real en FreeTicket cuando belo confirma el pago. Sin ellas la orden queda simulada. |
+   | `FT_WORKSPACE_ID`, `FT_API_URL` | Opcionales (workspace del organizador; default `https://admin.appfreeticket.com`). |
+   | `COP_PER_USD`, `FREETICKET_API`, `SIM_INCOME_USD` | Opcionales. |
    ```bash
    vercel env add ADMIN_TOKEN production
    ```

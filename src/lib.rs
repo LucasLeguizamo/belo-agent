@@ -180,12 +180,14 @@ fn bad_gateway(e: String) -> (StatusCode, String) {
 fn snapshot(st: &AppState, w: &belo::WalletView) -> Value {
     let mut v = serde_json::to_value(st).unwrap_or_default();
     v["wallet"] = json!(w);
+    v["budget_cents"] = json!(st.budget());
     v
 }
 
 /// Refresca contra belo y arma lo que muestra el panel.
 async fn view(c: &Ctx) -> Result<Value, String> {
     engine::refresh(c).await;
+    engine::refresh_income(c).await; // con caché de 5 min en la billetera
     let bal = c.wallet.balance(&c.store).await;
     c.store
         .with(|st| {
@@ -222,11 +224,21 @@ async fn set_rules(State(c): State<Ctx>, Json(r): Json<policy::Rules>) -> Res {
     if r.budget_cents < 0 || r.auto_approve_max_cents < 0 {
         return Err((StatusCode::BAD_REQUEST, "Montos negativos".into()));
     }
+    if r.fun_pct > 100 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "El % de ingresos va de 0 a 100".into(),
+        ));
+    }
     c.store
         .with(|st| {
+            let budget = if r.fun_pct > 0 {
+                format!("{}% de lo que cobraste en 30 días", r.fun_pct)
+            } else {
+                policy::usd(r.budget_cents)
+            };
             let t = format!(
-                "Cambiaste las reglas: presupuesto {}, compra sola hasta {}, máximo {} entradas{}.",
-                policy::usd(r.budget_cents),
+                "Cambiaste las reglas: presupuesto {budget}, compra sola hasta {}, máximo {} entradas{}.",
                 policy::usd(r.auto_approve_max_cents),
                 r.max_tickets,
                 if r.paused { ", agente PAUSADO" } else { "" }
