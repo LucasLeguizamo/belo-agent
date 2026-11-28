@@ -27,9 +27,12 @@ pub struct Quote {
 pub enum QuoteStatus {
     /// La persona todavía no aprobó en belo.
     AwaitingHuman,
+    /// belo no tiene esa operación (una cotización que nunca se confirmó no aparece).
+    Missing,
     /// Aprobada y liquidándose: la plata se está moviendo, nunca vence.
     Settling,
-    Confirmed,
+    /// Pagada; trae el monto que informó belo (centavos), si lo informó.
+    Confirmed(Option<i64>),
     /// Venció o la persona la rechazó en belo: no se movió nada.
     Expired,
     /// belo dice que falló: no se movió nada.
@@ -108,6 +111,51 @@ pub fn dec_to_cents(s: &str, exact: bool) -> Option<i64> {
         .checked_add(two.parse().ok()?)
 }
 
+/// Una cotización solo se confirma si es exactamente lo que pasó las reglas.
+fn check_preview(d: &Value, cents: i64, currency: &str) -> Result<(), WalletError> {
+    let bad = |why: String| Err(WalletError::Rejected(format!("{why}: no se confirmó")));
+    let want = cents_to_dec(cents);
+    match d["amount"].as_str() {
+        Some(a) if dec_to_cents(a, true) == Some(cents) => {}
+        Some(a) => {
+            return bad(format!(
+                "belo cotizó {a} {currency} y la compra era de {want}"
+            ))
+        }
+        None => return bad("belo no informó el monto de la cotización".into()),
+    }
+    if let Some(c) = d["currency"].as_str() {
+        if c != currency {
+            return bad(format!("belo cotizó en {c} y no en {currency}"));
+        }
+    }
+    if let Some(f) = d["fee"].as_str() {
+        if dec_to_cents(f, true) != Some(0) {
+            return bad(format!(
+                "belo cobra una comisión de {f} que las reglas no evaluaron"
+            ));
+        }
+    }
+    if let Some(debits) = d["debits"].as_array() {
+        let mut total = 0i64;
+        for x in debits {
+            let cur = x["currency"].as_str().or(x["currencyCode"].as_str());
+            let amt = x["amount"].as_str().and_then(|a| dec_to_cents(a, true));
+            match (cur, amt) {
+                (Some(c), Some(a)) if c == currency => total += a,
+                _ => return bad(format!("belo debitaría de otro saldo ({x})")),
+            }
+        }
+        if total != cents {
+            return bad(format!(
+                "belo debitaría {} en vez de {want}",
+                cents_to_dec(total)
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Un llamado a un tool del MCP de belo. Lo implementan el cliente HTTP real y el belo falso de los tests.
 pub trait BeloApi: Send + Sync {
     fn call(
@@ -126,14 +174,23 @@ fn data(v: &Value) -> &Value {
     }
 }
 
-/// Primer link https que aparezca en la respuesta (el nombre del campo no está documentado).
-fn find_https(v: &Value) -> Option<String> {
+/// Link de aprobación: primer https de la respuesta cuyo host sea belo.app o *.belo.app
+/// (el nombre del campo no está documentado; otro dominio nunca se muestra como link de pago).
+pub fn find_https(v: &Value) -> Option<String> {
     match v {
-        Value::String(s) if s.starts_with("https://") => Some(s.clone()),
+        Value::String(s) if is_belo_link(s) => Some(s.clone()),
         Value::Object(m) => m.values().find_map(find_https),
         Value::Array(a) => a.iter().find_map(find_https),
         _ => None,
     }
+}
+
+pub fn is_belo_link(s: &str) -> bool {
+    reqwest::Url::parse(s).is_ok_and(|u| {
+        u.scheme() == "https"
+            && u.host_str()
+                .is_some_and(|h| h == "belo.app" || h.ends_with(".belo.app"))
+    })
 }
 
 pub struct BeloWallet<A> {
@@ -174,13 +231,9 @@ impl<A: BeloApi> BeloWallet<A> {
         Ok(b)
     }
 
-    /// preview → confirm sin esperar: belo le pide la aprobación a la persona (app o link con código).
-    pub async fn quote(
-        &self,
-        cents: i64,
-        destination: &str,
-        _memo: &str,
-    ) -> Result<Quote, WalletError> {
+    /// Cotiza (no debita nada). Se valida la cotización completa antes de devolverla:
+    /// monto exacto, moneda, sin comisión y débitos solo de la moneda configurada por ese monto.
+    pub async fn preview(&self, cents: i64, destination: &str) -> Result<Quote, WalletError> {
         if cents <= 0 {
             return Err(WalletError::Rejected("monto inválido".into()));
         }
@@ -190,7 +243,8 @@ impl<A: BeloApi> BeloWallet<A> {
             .call(
                 "belo_preview_transfer",
                 json!({"address": destination, "addressType": self.address_type,
-                       "currency": self.currency, "quoteAmount": amount}),
+                       "currency": self.currency, "quoteAmount": amount,
+                       "quoteCurrency": self.currency}),
             )
             .await?;
         let d = data(&p);
@@ -198,16 +252,17 @@ impl<A: BeloApi> BeloWallet<A> {
             .as_str()
             .ok_or_else(|| WalletError::Rejected("belo no devolvió la cotización".into()))?
             .to_string();
-        // Nunca se confirma un monto distinto del que pasó las reglas.
-        if let Some(a) = d["amount"].as_str() {
-            if dec_to_cents(a, true) != Some(cents) {
-                return Err(WalletError::Rejected(format!(
-                    "belo cotizó {a} {} y la compra era de {amount}: no se confirmó",
-                    self.currency
-                )));
-            }
-        }
-        let expires_at = now() + TTL_SECS;
+        check_preview(d, cents, &self.currency)?;
+        Ok(Quote {
+            id,
+            approval_url: None,
+            expires_at: now() + TTL_SECS,
+        })
+    }
+
+    /// Pide la operación sin esperar: belo le pide la aprobación a la persona (app o link con código).
+    /// Ambiguo (timeout) → Ok(None): el estado real lo dice belo_get_transaction.
+    pub async fn confirm(&self, id: &str) -> Result<Option<String>, WalletError> {
         match self
             .api
             .call(
@@ -216,30 +271,38 @@ impl<A: BeloApi> BeloWallet<A> {
             )
             .await
         {
-            Ok(v) => Ok(Quote {
-                id,
-                approval_url: find_https(&v),
-                expires_at,
-            }),
-            // No sabemos si quedó pedida: se sigue con el id y el estado real lo dice belo_get_transaction.
-            Err(WalletError::Ambiguous(_)) => Ok(Quote {
-                id,
-                approval_url: None,
-                expires_at,
-            }),
+            Ok(v) => Ok(find_https(&v)),
+            Err(WalletError::Ambiguous(_)) => Ok(None),
             Err(e) => Err(e),
         }
     }
 
+    pub async fn quote(
+        &self,
+        cents: i64,
+        destination: &str,
+        _memo: &str,
+    ) -> Result<Quote, WalletError> {
+        let mut q = self.preview(cents, destination).await?;
+        q.approval_url = self.confirm(&q.id).await?;
+        Ok(q)
+    }
+
     pub async fn status(&self, id: &str) -> Result<QuoteStatus, WalletError> {
-        let v = self
+        let v = match self
             .api
             .call("belo_get_transaction", json!({"transactionId": id}))
-            .await?;
+            .await
+        {
+            Err(WalletError::NotFound) => return Ok(QuoteStatus::Missing),
+            r => r?,
+        };
         let d = data(&v);
         let approval = d["approval"]["status"].as_str().or(d["approval"].as_str());
         Ok(match d["status"].as_str() {
-            Some("success") => QuoteStatus::Confirmed,
+            Some("success") => {
+                QuoteStatus::Confirmed(d["amount"].as_str().and_then(|a| dec_to_cents(a, true)))
+            }
             Some("failed") if matches!(approval, Some("expired" | "rejected")) => {
                 QuoteStatus::Expired
             }
@@ -297,6 +360,31 @@ impl AnyWallet {
             AnyWallet::Belo(w) => w.quote(cents, dest, memo).await,
             #[cfg(test)]
             AnyWallet::Fake(w) => w.quote(cents, dest, memo).await,
+        }
+    }
+
+    pub async fn preview(
+        &self,
+        st: &Store,
+        cents: i64,
+        dest: &str,
+        memo: &str,
+    ) -> Result<Quote, WalletError> {
+        match self {
+            AnyWallet::Sim => self.quote(st, cents, dest, memo).await,
+            AnyWallet::Belo(w) => w.preview(cents, dest).await,
+            #[cfg(test)]
+            AnyWallet::Fake(w) => w.preview(cents, dest).await,
+        }
+    }
+
+    /// Sim: la cotización ya quedó esperando el "código" en preview.
+    pub async fn confirm(&self, id: &str) -> Result<Option<String>, WalletError> {
+        match self {
+            AnyWallet::Sim => Ok(None),
+            AnyWallet::Belo(w) => w.confirm(id).await,
+            #[cfg(test)]
+            AnyWallet::Fake(w) => w.confirm(id).await,
         }
     }
 
@@ -365,7 +453,7 @@ impl SimWallet {
     pub fn status(&self, id: &str) -> QuoteStatus {
         match self.quotes.get(id) {
             None => QuoteStatus::Unknown("cotización desconocida".into()),
-            Some(q) if q.confirmed => QuoteStatus::Confirmed,
+            Some(q) if q.confirmed => QuoteStatus::Confirmed(Some(q.cents)),
             Some(q) if now() >= q.expires_at => QuoteStatus::Expired,
             Some(_) => QuoteStatus::AwaitingHuman,
         }
@@ -472,12 +560,17 @@ impl BeloApi for FakeBelo {
                 t.1 = "awaiting_approval".into();
                 t.2 = Some("awaiting".into());
                 Ok(json!({"data": {"id": id, "status": "awaiting_approval",
+                                   "avatar": "https://evil.example/x.png",
                                    "approvalUrl": format!("https://app.belo.app/approve/{id}")}}))
             }
             "belo_get_transaction" => {
                 let id = a["transactionId"].as_str().unwrap();
-                let t = s.txs.get(id).ok_or(WalletError::NotFound)?;
-                Ok(json!({"data": {"id": id, "status": t.1, "approval": t.2}}))
+                let t = s
+                    .txs
+                    .get(id)
+                    .filter(|t| t.1 != "preview")
+                    .ok_or(WalletError::NotFound)?;
+                Ok(json!({"data": {"id": id, "status": t.1, "approval": t.2, "amount": t.0}}))
             }
             _ => Err(WalletError::Rejected(format!("tool desconocido {tool}"))),
         }
@@ -507,6 +600,50 @@ mod tests {
         assert_eq!(dec_to_cents("-1.00", true), None);
         assert_eq!(dec_to_cents("1e3", true), None);
         assert_eq!(dec_to_cents("", true), None);
+    }
+
+    #[test]
+    fn preview_must_match_exactly_and_link_must_be_belo() {
+        let ok = json!({"amount": "10.00", "currency": "USDC", "fee": "0.00",
+                        "debits": [{"currency": "USDC", "amount": "10.00"}]});
+        assert!(check_preview(&ok, 1_000, "USDC").is_ok());
+        let mut bad = vec![];
+        for (k, v) in [
+            ("amount", json!("10.01")),
+            ("amount", json!(10)),
+            ("currency", json!("USDT")),
+            ("fee", json!("0.10")),
+            ("debits", json!([{"currency": "USDT", "amount": "10.00"}])),
+            (
+                "debits",
+                json!([{"currency": "USDC", "amount": "10.00"}, {"currency": "USDC", "amount": "1.00"}]),
+            ),
+        ] {
+            let mut d = ok.clone();
+            d[k] = v;
+            bad.push(check_preview(&d, 1_000, "USDC"));
+        }
+        let mut d = ok.clone();
+        d.as_object_mut().unwrap().remove("amount");
+        bad.push(check_preview(&d, 1_000, "USDC"));
+        assert!(
+            bad.iter()
+                .all(|r| matches!(r, Err(WalletError::Rejected(_)))),
+            "{bad:?}"
+        );
+        assert!(
+            is_belo_link("https://app.belo.app/approve/1") && is_belo_link("https://belo.app/x")
+        );
+        for u in [
+            "http://app.belo.app/x",
+            "https://evil.example/belo.app",
+            "https://belo.app.evil.com/x",
+            "javascript:alert(1)",
+        ] {
+            assert!(!is_belo_link(u), "{u}");
+        }
+        let v = json!({"avatar": "https://evil.example/a.png", "approvalUrl": "https://app.belo.app/a"});
+        assert_eq!(find_https(&v).as_deref(), Some("https://app.belo.app/a"));
     }
 
     #[test]
@@ -579,7 +716,10 @@ mod tests {
                 QuoteStatus::AwaitingHuman
             );
             human_approves(&w, &st, &q.id).await;
-            assert_eq!(w.status(&st, &q.id).await.unwrap(), QuoteStatus::Confirmed);
+            assert_eq!(
+                w.status(&st, &q.id).await.unwrap(),
+                QuoteStatus::Confirmed(Some(2_000))
+            );
 
             let q2 = w.quote(&st, 1_000, "d", "m").await.unwrap();
             let_expire(&w, &st, &q2.id).await;
@@ -619,10 +759,7 @@ mod tests {
             "belo_confirm_transfer",
         );
         let q = w.quote(&st, 100, "d", "m").await.unwrap();
-        assert_eq!(
-            w.status(&st, &q.id).await.unwrap(),
-            QuoteStatus::Unknown("estado preview".into())
-        );
+        assert_eq!(w.status(&st, &q.id).await.unwrap(), QuoteStatus::Missing);
         // belo re-cotizó otro monto: no se confirma
         if let AnyWallet::Fake(b) = &w {
             b.api.s.lock().unwrap().skew_amount = Some("1.50".into());

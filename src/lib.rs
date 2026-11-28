@@ -261,6 +261,13 @@ async fn decide(
         "approve" => {
             engine::approve(&c, id).await.map_err(conflict)?;
         }
+        "close_review" => {
+            c.store
+                .with(|st| st.close_review(id))
+                .await
+                .map_err(bad_gateway)?
+                .map_err(conflict)?;
+        }
         "reject" => {
             c.store
                 .with(|st| st.reject(id))
@@ -353,7 +360,7 @@ async fn belo_callback(
     axum::extract::Query(q): axum::extract::Query<CallbackIn>,
 ) -> Response {
     let r = match (q.code, q.state, q.error) {
-        (_, _, Some(e)) => Err(format!("belo no autorizó la conexión ({e})")),
+        (_, _, Some(_)) => Err("belo no autorizó la conexión".into()),
         (Some(code), Some(state), None) => belo_real::callback(&c.store, &code, &state).await,
         _ => Err("Faltan code o state".into()),
     };

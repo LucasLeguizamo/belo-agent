@@ -143,7 +143,7 @@ async fn call_tool(c: &Ctx, agent: &str, name: &str, a: &Value) -> Result<String
         }
         "estado_compra" => {
             let id = a["id"].as_u64().ok_or("id tiene que ser un entero")?;
-            Ok(engine::status(c, id).await?.to_string())
+            Ok(engine::status(c, id, agent).await?.to_string())
         }
         _ => Err(format!("Herramienta desconocida: {name}")),
     }

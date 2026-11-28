@@ -25,6 +25,7 @@ function render(s) {
       <span class="mut">Por qué: ${esc(p.reason)}</span>
       ${p.why_approval && p.status === "pending_human" ? `<br><span class="pendiente">${esc(p.why_approval)}</span>` : ""}
       ${p.status === "pending_human" ? `<div class="row"><button data-id="${p.id}" data-act="approve">Aprobar</button><button class="ghost" data-id="${p.id}" data-act="reject">Rechazar</button></div>` : ""}
+      ${p.status === "review" ? `<div class="row"><button class="ghost" data-id="${p.id}" data-act="close_review">Revisé en belo: no hubo movimiento</button></div>` : ""}
       ${p.status === "awaiting_belo" && p.approval_url ? `<div class="row"><a href="${esc(p.approval_url)}" target="_blank" rel="noopener">Confirmar en belo</a></div>` : ""}
       ${p.status === "awaiting_belo" && s.wallet.sim ? `<div class="row"><button data-id="${p.id}" data-act="confirm">Confirmar en belo (simulado)</button></div>` : ""}
     </div>`).join("") : '<div class="mut">Ninguna todavía.</div>';
@@ -66,7 +67,7 @@ async function ask(q) {
   } finally { btn.disabled = false; refresh().catch(() => {}); }
 }
 
-$("#pending").onclick = (e) => { const b = e.target.closest("button[data-act]"); if (b) decide(+b.dataset.id, b.dataset.act); };
+$("#pending").onclick = (e) => { const b = e.target.closest("button[data-act]"); if (!b) return; if (b.dataset.act === "close_review" && !confirm("¿Revisaste en la app de belo que esta operación NO se cobró? Si se cobró, no la cierres.")) return; decide(+b.dataset.id, b.dataset.act); };
 $("#send").onsubmit = (e) => { e.preventDefault(); const t = e.target.q; ask(t.value); t.value = ""; };
 $("#send").q.onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); $("#send").requestSubmit(); } };
 document.querySelectorAll("[data-q]").forEach((b) => (b.onclick = () => ask(b.dataset.q)));

@@ -232,33 +232,40 @@ impl AppState {
         for i in 0..self.proposals.len() {
             let p = self.proposals[i].clone();
             let q = p.quote_id.as_deref().and_then(|q| seen.get(q));
+            use Status::{AwaitingBelo as Aw, Quoting as Qt, Review as Rv};
             match (p.status, q) {
-                (Status::AwaitingBelo | Status::Review, Some(QuoteStatus::Confirmed)) => {
-                    self.settle(i)
-                }
-                (Status::AwaitingBelo | Status::Review, Some(QuoteStatus::Expired)) => {
-                    self.expire(i)
-                }
-                (Status::AwaitingBelo | Status::Review, Some(QuoteStatus::Failed(e))) => {
+                (Aw | Rv | Qt, Some(QuoteStatus::Confirmed(paid))) => self.settle(i, *paid),
+                (Aw | Rv | Qt, Some(QuoteStatus::Expired)) => self.expire(i),
+                (Aw | Rv | Qt, Some(QuoteStatus::Failed(e))) => {
                     let t = format!(
                         "belo informó que la operación falló ({e}). No se movió plata: {} × {} para {}.",
                         p.quantity, p.ticket_type, p.event_name
                     );
                     self.close(i, Status::Rejected, "error", t)
                 }
-                (Status::AwaitingBelo, Some(QuoteStatus::Unknown(e))) => {
+                // belo no tiene la operación y la cotización ya venció: nunca se podrá aprobar.
+                (Aw | Rv | Qt, Some(QuoteStatus::Missing)) if now >= p.expires_at => self.expire(i),
+                (Aw | Qt, Some(QuoteStatus::Unknown(e))) => {
                     self.review(i, format!("belo respondió algo que no sabemos leer ({e})"))
                 }
-                (Status::AwaitingBelo, Some(QuoteStatus::AwaitingHuman)) if now >= p.expires_at => {
-                    self.expire(i)
+                // Nunca se vence por el reloj local mientras belo diga que sigue esperando:
+                // solo belo cierra (failed/expired). Si sigue así mucho después, a revisar.
+                (Aw, Some(QuoteStatus::AwaitingHuman) | None) if now >= p.expires_at + TTL_SECS => {
+                    self.review(
+                        i,
+                        "belo no cerró la operación mucho después de su vencimiento".into(),
+                    )
                 }
-                // Sin respuesta de belo mucho después del vencimiento: no se sabe si cobró.
-                (Status::AwaitingBelo, None) if now >= p.expires_at + TTL_SECS => self.review(
-                    i,
-                    "no pudimos consultar a belo desde que venció la cotización".into(),
-                ),
-                (Status::Quoting, _) if now >= p.created_at.max(p.expires_at) + 60 => {
-                    self.review(i, "se cortó mientras se pedía la cotización a belo".into())
+                // El confirm solo se llama después de guardar el id: sin id, belo nunca recibió el pedido.
+                (Qt, _) if p.quote_id.is_none() && now >= p.expires_at + 60 => {
+                    let t = format!(
+                        "No se llegó a pedir el pago en belo: {} × {} para {}. No se movió plata.",
+                        p.quantity, p.ticket_type, p.event_name
+                    );
+                    self.close(i, Status::Expired, "vencida", t)
+                }
+                (Qt, None) if now >= p.expires_at + 60 => {
+                    self.review(i, "se cortó mientras se pedía el pago en belo".into())
                 }
                 (Status::PendingHuman, _) if now >= p.expires_at => self.expire(i),
                 _ => {}
@@ -298,16 +305,28 @@ impl AppState {
     }
 
     /// belo confirmó: recién acá la plata cuenta como gastada (una sola vez: la propuesta se cierra).
-    fn settle(&mut self, i: usize) {
+    /// `paid` = monto que informó belo; si no lo informó, el que se aprobó.
+    fn settle(&mut self, i: usize, paid: Option<i64>) {
         let p = self.proposals[i].clone();
-        self.spent_cents += p.total_cents;
+        let paid = paid.unwrap_or(p.total_cents);
+        self.spent_cents += paid;
+        let diff = if paid != p.total_cents {
+            format!(
+                " OJO: belo informó {} y la compra aprobada era de {}.",
+                usd(paid),
+                usd(p.total_cents)
+            )
+        } else {
+            String::new()
+        };
         // ponytail: orden simulada; la real es POST /api/public/orders de FreeTicket.
         let text = format!(
-            "Compré {} × {} para {} ({}). Pagué {} = {} de tu saldo USDC en Belo (tasa {} COP/USD). \
-             Por qué: {}. Confirmación {} en belo. Orden FT-SIM-{:04} (simulada). Te quedan {} de presupuesto.",
-            p.quantity, p.ticket_type, p.event_name,
+            "Pagué {} = {} de tu saldo USDC en belo por {} × {} para {} ({}) (tasa {} COP/USD).{diff} \
+             Por qué: {}. Confirmación {} en belo. La orden de FreeTicket es simulada (FT-SIM-{:04}): \
+             no se emitió una entrada real. Te quedan {} de presupuesto.",
+            cop(p.total_cop), usd(paid), p.quantity, p.ticket_type, p.event_name,
             p.starts_at.replace('T', " ").get(..16).unwrap_or(""),
-            cop(p.total_cop), usd(p.total_cents), self.cop_per_usd, p.reason,
+            self.cop_per_usd, p.reason,
             p.quote_id.as_deref().unwrap_or("?"), p.id,
             usd(self.rules.budget_cents - self.spent_cents),
         );
@@ -342,19 +361,50 @@ impl AppState {
         ))
     }
 
-    /// Resultado de la cotización. Error claro de belo = rechazo sin plata movida.
-    pub fn attach_quote(&mut self, id: u64, r: Result<Quote, WalletError>) -> String {
+    /// Paso 1: la cotización (no debita nada). Se guarda el id ANTES de pedir el pago,
+    /// así una caída después del confirm nunca pierde la operación. Err = texto para el agente.
+    pub fn attach_preview(
+        &mut self,
+        id: u64,
+        r: Result<Quote, WalletError>,
+    ) -> Result<String, String> {
         let Ok(i) = self.find(id, Status::Quoting) else {
-            return self.result_text(id);
+            return Err(self.result_text(id));
         };
         match r {
             Ok(q) => {
                 let p = &mut self.proposals[i];
-                p.status = Status::AwaitingBelo;
-                p.quote_id = Some(q.id);
-                // El link lo muestra el panel como <a href>: solo https (nada de javascript:).
-                p.approval_url = safe_link(q.approval_url);
+                p.quote_id = Some(q.id.clone());
                 p.expires_at = q.expires_at;
+                Ok(q.id)
+            }
+            Err(e) => {
+                self.close(
+                    i,
+                    Status::Rejected,
+                    "error",
+                    format!("No se pudo cotizar en belo: {e}."),
+                );
+                Err(self.result_text(id))
+            }
+        }
+    }
+
+    /// Paso 2: resultado del pedido de pago. `Ok(link)` = belo espera a la persona.
+    pub fn attach_quote(&mut self, id: u64, r: Result<Option<String>, WalletError>) -> String {
+        let Ok(i) = self.idx(id) else {
+            return self.result_text(id);
+        };
+        let p = &self.proposals[i];
+        if !matches!(p.status, Status::Quoting | Status::Review) || p.quote_id.is_none() {
+            return self.result_text(id);
+        }
+        match r {
+            Ok(url) => {
+                let p = &mut self.proposals[i];
+                p.status = Status::AwaitingBelo;
+                // El link lo muestra el panel como <a href>: solo https de belo.
+                p.approval_url = url.filter(|u| belo::is_belo_link(u));
                 let t = format!(
                     "{} × {} para {} ({}): esperando tu confirmación en belo.",
                     p.quantity,
@@ -365,14 +415,27 @@ impl AppState {
                 let agent = p.agent.clone();
                 self.log("esperando", &agent, t);
             }
+            // belo dijo que no, claramente: el pago no quedó pedido.
             Err(e) => self.close(
                 i,
                 Status::Rejected,
                 "error",
-                format!("No se pudo cotizar en belo: {e}."),
+                format!("belo no aceptó el pedido de pago: {e}."),
             ),
         }
         self.result_text(id)
+    }
+
+    /// La persona revisó en belo que no hubo movimiento y cierra a mano algo que quedó a revisar.
+    pub fn close_review(&mut self, id: u64) -> Result<String, String> {
+        let i = self.find(id, Status::Review)?;
+        let p = &self.proposals[i];
+        let t = format!(
+            "Cerraste a mano {} × {} para {}: revisaste en belo que no hubo movimiento. Se libera el monto reservado.",
+            p.quantity, p.ticket_type, p.event_name
+        );
+        self.close(i, Status::Rejected, "rechazada", t.clone());
+        Ok(t)
     }
 
     /// Texto para el agente según cómo quedó la propuesta.
@@ -525,6 +588,7 @@ impl AppState {
             return Ok((t, None));
         }
         self.proposals[i].status = Status::Quoting;
+        self.proposals[i].expires_at = belo::now() + TTL_SECS;
         Ok((
             format!("Aprobaste la propuesta {id}: se está cotizando en belo."),
             Some(id),
@@ -549,7 +613,7 @@ impl AppState {
         let i = self.find(id, Status::AwaitingBelo)?;
         let q = self.proposals[i].quote_id.clone().unwrap_or_default();
         self.wallet.confirm_sim(&q)?;
-        self.settle(i);
+        self.settle(i, None);
         Ok(self.proposals[i].note.clone())
     }
 
@@ -557,7 +621,12 @@ impl AppState {
     pub fn to_poll(&mut self, now: u64, every: u64) -> Vec<String> {
         self.proposals
             .iter_mut()
-            .filter(|p| matches!(p.status, Status::AwaitingBelo | Status::Review))
+            .filter(|p| {
+                matches!(
+                    p.status,
+                    Status::Quoting | Status::AwaitingBelo | Status::Review
+                )
+            })
             .filter(|p| now >= p.checked_at + every)
             .filter_map(|p| {
                 p.checked_at = now;
@@ -574,15 +643,18 @@ impl AppState {
             .unwrap_or_default()
     }
 
-    /// Consulta para agentes externos.
-    pub fn status(&self, id: u64) -> Option<Value> {
-        self.proposals.iter().find(|p| p.id == id).map(|p| {
-            json!({
-                "id": p.id, "agent": p.agent, "status": p.status, "note": p.note,
-                "total_usd": usd(p.total_cents), "expires_at": p.expires_at,
-                "approval_url": p.approval_url,
+    /// Consulta para agentes externos: cada agente solo ve sus propias propuestas.
+    pub fn status(&self, id: u64, agent: &str) -> Option<Value> {
+        self.proposals
+            .iter()
+            .find(|p| p.id == id && p.agent == agent)
+            .map(|p| {
+                json!({
+                    "id": p.id, "agent": p.agent, "status": p.status, "note": p.note,
+                    "total_usd": usd(p.total_cents), "expires_at": p.expires_at,
+                    "approval_url": p.approval_url,
+                })
             })
-        })
     }
 
     pub fn rules_json(&self) -> Value {
@@ -594,10 +666,6 @@ impl AppState {
             "paused": self.rules.paused,
         })
     }
-}
-
-fn safe_link(u: Option<String>) -> Option<String> {
-    u.filter(|u| u.starts_with("https://"))
 }
 
 /// Falla rápido al arrancar si la config no sirve.
@@ -717,7 +785,12 @@ pub async fn quote_step(c: &Ctx, id: u64) -> Result<String, String> {
         return Ok(format!("La propuesta {id} ya se está cotizando en belo."));
     }
     let (cents, dest, memo) = c.store.with(|s| s.quote_args(id)).await??;
-    let r = c.wallet.quote(&c.store, cents, &dest, &memo).await;
+    let pv = c.wallet.preview(&c.store, cents, &dest, &memo).await;
+    let qid = match c.store.with(|s| s.attach_preview(id, pv)).await? {
+        Ok(q) => q,
+        Err(text) => return Ok(text),
+    };
+    let r = c.wallet.confirm(&qid).await;
     c.store.with(|s| s.attach_quote(id, r)).await
 }
 
@@ -770,10 +843,10 @@ pub async fn approve(c: &Ctx, id: u64) -> Result<String, String> {
     }
 }
 
-pub async fn status(c: &Ctx, id: u64) -> Result<Value, String> {
+pub async fn status(c: &Ctx, id: u64, agent: &str) -> Result<Value, String> {
     refresh(c).await;
     c.store
-        .with(|s| s.status(id))
+        .with(|s| s.status(id, agent))
         .await?
         .ok_or_else(|| "No existe esa propuesta".into())
 }
@@ -849,7 +922,10 @@ mod tests {
                     .wallet
                     .quote(cents, &dest, &memo)
                     .map_err(WalletError::Rejected);
-                s.attach_quote(id, r)
+                if let Err(t) = s.attach_preview(id, r) {
+                    return t;
+                }
+                s.attach_quote(id, Ok(None))
             }
             None => text,
         }
@@ -879,7 +955,7 @@ mod tests {
         assert_eq!(s.wallet.balance(), 13_000);
         let seen = HashMap::from([(
             s.proposals[0].quote_id.clone().unwrap(),
-            QuoteStatus::Confirmed,
+            QuoteStatus::Confirmed(None),
         )]);
         s.sweep_with(belo::now(), &seen);
         assert_eq!(
@@ -955,8 +1031,14 @@ mod tests {
         submit(&mut s, "a", priced_tt(1_000, 7)); // AwaitingBelo
         let q = s.proposals[1].quote_id.clone().unwrap();
         let later = belo::now() + TTL_SECS + 1;
-        s.sweep_with(later, &HashMap::from([(q, QuoteStatus::AwaitingHuman)]));
+        s.sweep_with(
+            later,
+            &HashMap::from([(q.clone(), QuoteStatus::AwaitingHuman)]),
+        );
         assert_eq!(s.proposals[0].status, Status::Expired);
+        // el reloj local nunca cierra algo que belo todavía puede cobrar: solo belo lo vence
+        assert_eq!(s.proposals[1].status, Status::AwaitingBelo);
+        s.sweep_with(later, &HashMap::from([(q, QuoteStatus::Expired)]));
         assert_eq!(s.proposals[1].status, Status::Expired);
         assert!(s.approve(1, BAL, &priced(5_000)).is_err());
         assert_eq!(s.inflight(None), (0, 0)); // liberan presupuesto
@@ -992,7 +1074,7 @@ mod tests {
         );
         // a revisar se sigue consultando; si belo confirma, cuenta una vez
         assert!(s.to_poll(later, 0).contains(&q2));
-        s.sweep_with(later, &HashMap::from([(q2, QuoteStatus::Confirmed)]));
+        s.sweep_with(later, &HashMap::from([(q2, QuoteStatus::Confirmed(None))]));
         assert_eq!(s.proposals[1].status, Status::Executed);
         assert_eq!(s.spent_cents, 1_000);
         // belo dice failed: rechazada, sin gasto
@@ -1011,11 +1093,55 @@ mod tests {
         let much_later = belo::now() + 2 * TTL_SECS + 1;
         s.sweep_with(much_later, &HashMap::new());
         assert_eq!(s.proposals[0].status, Status::Review);
-        // y una cotización que se cortó a mitad de camino también
+        // se cortó antes de guardar el id: belo nunca recibió el pedido de pago → vencida, sin plata
         s.submit("b", priced_tt(1_000, 3), "x".into(), BAL);
         assert_eq!(s.proposals[1].status, Status::Quoting);
         s.sweep_with(much_later + TTL_SECS + 61, &HashMap::new());
-        assert_eq!(s.proposals[1].status, Status::Review);
+        assert_eq!(s.proposals[1].status, Status::Expired);
+        // se cortó después de guardar el id (el confirm pudo llegar): a revisar, y se sigue consultando
+        let (_, q) = s.submit("c", priced_tt(1_000, 4), "x".into(), BAL);
+        let id = q.unwrap();
+        s.attach_preview(
+            id,
+            Ok(Quote {
+                id: "Q-1".into(),
+                approval_url: None,
+                expires_at: 0,
+            }),
+        )
+        .unwrap();
+        s.sweep_with(much_later, &HashMap::new());
+        assert_eq!(s.proposals[2].status, Status::Review);
+        assert!(s.to_poll(much_later + 100, 0).contains(&"Q-1".to_string()));
+        // la persona revisó en belo y no hubo cobro: lo cierra a mano y se libera el monto
+        assert!(s.close_review(id).unwrap().contains("no hubo movimiento"));
+        assert_eq!(s.proposals[2].status, Status::Rejected);
+        assert_eq!(
+            s.inflight(None).0,
+            1_000,
+            "queda solo la primera, a revisar"
+        );
+    }
+
+    #[test]
+    fn settle_counts_what_belo_reports_and_status_is_per_agent() {
+        let mut s = state();
+        submit(&mut s, "Grok", priced(1_000));
+        let q = s.proposals[0].quote_id.clone().unwrap();
+        s.sweep_with(
+            belo::now(),
+            &HashMap::from([(q, QuoteStatus::Confirmed(Some(1_050)))]),
+        );
+        assert_eq!(s.spent_cents, 1_050);
+        assert!(s.proposals[0].note.contains("OJO"));
+        assert!(s.proposals[0]
+            .note
+            .contains("no se emitió una entrada real"));
+        assert!(s.status(1, "Grok").is_some());
+        assert!(
+            s.status(1, "Otro").is_none(),
+            "un agente no ve propuestas de otro"
+        );
     }
 
     #[test]
@@ -1058,13 +1184,6 @@ mod tests {
         assert!(s.proposals.iter().any(|p| p.agent == "vivo"));
         assert_eq!(s.proposals[0].id, 901); // se fueron las más viejas
         assert!(serde_json::to_string(&s).unwrap().len() < 300_000);
-    }
-
-    #[test]
-    fn approval_url_must_be_https() {
-        assert_eq!(safe_link(Some("javascript:alert(1)".into())), None);
-        assert_eq!(safe_link(Some("http://x".into())), None);
-        assert!(safe_link(Some("https://belo.app/a".into())).is_some());
     }
 
     #[test]
@@ -1144,6 +1263,33 @@ mod tests {
             .unwrap();
         let r = quote_step(&c, q.unwrap()).await.unwrap();
         assert!(r.starts_with("RECHAZADA") && r.contains("Operar"), "{r}");
-        assert_eq!(c.store.with(|s| s.spent_cents).await.unwrap(), 2_000);
+        // el pedido de pago llega a belo y justo falla guardar el resultado: el id ya estaba
+        // guardado desde la cotización, así que el cobro posterior se registra igual
+        let (_, q) = c
+            .store
+            .with(|s| s.submit("Claude", priced_tt(1_000, 6), "x".into(), bal))
+            .await
+            .unwrap();
+        let id = q.unwrap();
+        c.store.claim_exec(&format!("quote:{id}")).await.unwrap();
+        let (cents, dest, memo) = c.store.with(|s| s.quote_args(id)).await.unwrap().unwrap();
+        let pv = c.wallet.preview(&c.store, cents, &dest, &memo).await;
+        let qid = c
+            .store
+            .with(|s| s.attach_preview(id, pv))
+            .await
+            .unwrap()
+            .unwrap();
+        c.wallet.confirm(&qid).await.unwrap(); // belo ya espera a la persona
+                                               // (no se llama attach_quote: simula que se cayó el store)
+        f.api.set(&qid, "success", Some("approved"));
+        refresh(&c).await;
+        let st = c
+            .store
+            .with(|s| (s.status_of(id), s.spent_cents))
+            .await
+            .unwrap();
+        assert_eq!(st, ("executed".to_string(), 3_000));
+        assert_eq!(c.store.with(|s| s.spent_cents).await.unwrap(), 3_000);
     }
 }

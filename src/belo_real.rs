@@ -16,8 +16,7 @@ use std::sync::Arc;
 const AUTH: &str = "https://bifrost.belo.app";
 const RESOURCE: &str = "https://b2b.belo.app";
 /// Solo lo necesario: saldo, estado de operaciones y transferir. Nada de pix, swaps ni tarjetas.
-const SCOPES: &str =
-    "offline_access account:read transactions:read transfers:read transfers:initiate";
+const SCOPES: &str = "offline_access account:read transactions:read transfers:initiate";
 const TOKEN_KEY: &str = "belo-agent:belo:token";
 const CLIENT_KEY: &str = "belo-agent:belo:client";
 
@@ -221,7 +220,32 @@ async fn access_token(st: &Store) -> Result<String, WalletError> {
     if t.exp > now() + 60 {
         return Ok(t.access);
     }
-    let refresh = t.refresh.ok_or(WalletError::NotConnected)?;
+    // Un solo renovador a la vez entre instancias (el refresh token puede rotar).
+    let lock = "belo-refresh";
+    if !st.claim_exec(lock).await.map_err(WalletError::Ambiguous)? {
+        return Err(WalletError::Ambiguous(
+            "se está renovando la sesión de belo, probá en unos segundos".into(),
+        ));
+    }
+    let r = renew(st, t).await;
+    st.release_exec(lock).await;
+    r
+}
+
+async fn renew(st: &Store, stale: Tok) -> Result<String, WalletError> {
+    // Otra instancia pudo renovar mientras esperábamos.
+    if let Some(t) = st
+        .kv_get(TOKEN_KEY)
+        .await
+        .map_err(WalletError::Ambiguous)?
+        .and_then(|s| open(&s).ok())
+        .and_then(|s| serde_json::from_str::<Tok>(&s).ok())
+    {
+        if t.exp > now() + 60 {
+            return Ok(t.access);
+        }
+    }
+    let refresh = stale.refresh.ok_or(WalletError::NotConnected)?;
     let cid = client_id(st).await.map_err(WalletError::Ambiguous)?;
     let mut n = token_req(&[
         ("grant_type", "refresh_token"),
@@ -230,7 +254,14 @@ async fn access_token(st: &Store) -> Result<String, WalletError> {
         ("resource", RESOURCE),
     ])
     .await
-    .map_err(|_| WalletError::NotConnected)?;
+    // Solo un refresh inválido obliga a reconectar; lo demás (red, 5xx) es transitorio.
+    .map_err(|e| {
+        if e.contains("invalid_grant") {
+            WalletError::NotConnected
+        } else {
+            WalletError::Ambiguous(e)
+        }
+    })?;
     n.refresh = n.refresh.or(Some(refresh));
     save(st, &n).await.map_err(WalletError::Ambiguous)?;
     Ok(n.access)
