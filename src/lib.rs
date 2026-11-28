@@ -267,11 +267,16 @@ async fn decide(
     State(c): State<Ctx>,
     headers: HeaderMap,
     Path((id, action)): Path<(u64, String)>,
+    body: axum::body::Bytes,
 ) -> Res {
+    // El panel manda la versión de la cotización que vio la persona al aprobar una conversión.
+    let version = serde_json::from_slice::<Value>(&body)
+        .ok()
+        .and_then(|v| v["version"].as_u64());
     let conflict = |e: String| (StatusCode::CONFLICT, e);
     match action.as_str() {
         "approve" => {
-            engine::approve(&c, id).await.map_err(conflict)?;
+            engine::approve(&c, id, version).await.map_err(conflict)?;
         }
         "close_review" => {
             c.store

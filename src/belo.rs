@@ -180,7 +180,7 @@ impl std::fmt::Display for WalletError {
         use WalletError::*;
         match self {
             NotConnected => write!(f, "belo no está conectado: en el panel tocá «Conectar belo»"),
-            NoPermission => write!(f, "falta el permiso «Operar» en belo: volvé a conectar belo y tildá «Operar»"),
+            NoPermission => write!(f, "falta un permiso en belo (para convertir y transferir hace falta «Operar»): reconectá belo desde el panel con «Conectar belo» y tildá «Operar»"),
             RateLimited => write!(f, "belo pidió esperar por demasiados pedidos: probá de nuevo en un minuto"),
             Blocked => write!(f, "belo bloqueó el pedido desde este servidor: hay que pedirle a belo que habilite el acceso"),
             NotFound => write!(f, "belo no encontró esa operación"),
@@ -475,6 +475,18 @@ impl<A: BeloApi> BeloWallet<A> {
         Ok(b)
     }
 
+    /// Saldo disponible de cualquier moneda (sin caché), hacia abajo.
+    pub async fn balance_of(&self, cur: &str) -> Result<i64, WalletError> {
+        let v = self.api.call("belo_get_balances", json!({})).await?;
+        v["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|c| c["currencyCode"] == cur)
+            .and_then(|c| dec_to_cents(c["available"].as_str()?, false))
+            .ok_or_else(|| WalletError::Ambiguous(format!("belo no devolvió saldo en {cur}")))
+    }
+
     /// Cotiza (no debita nada). Se valida la cotización completa antes de devolverla:
     /// monto exacto, moneda, sin comisión y débitos solo de la moneda configurada por ese monto.
     pub async fn preview(&self, cents: i64, destination: &str) -> Result<Quote, WalletError> {
@@ -558,23 +570,23 @@ impl<A: BeloApi> BeloWallet<A> {
         let Some(id) = d["id"].as_str() else {
             return bad("belo no devolvió la cotización");
         };
-        let legs = |k: &str, cur: &str| -> Option<i64> {
+        // Falla cerrado: cada dato que se muestra o se compara tiene que venir en la cotización.
+        let legs = |k: &str, cur: &str, exact: bool| -> Option<i64> {
             let mut sum = 0i64;
-            for x in d[k].as_array()? {
+            for x in d[k].as_array().filter(|a| !a.is_empty())? {
                 let c = x["currency"].as_str().or(x["currencyCode"].as_str())?;
                 (c == cur).then_some(())?; // una pata en otra moneda: no se entiende
-                sum += dec_to_cents(x["amount"].as_str()?, true)?;
+                sum += dec_to_cents(x["amount"].as_str()?, exact)?;
             }
             Some(sum)
         };
-        let debits = match d["debits"].as_array() {
-            Some(_) => match legs("debits", from) {
-                Some(t) if t == cents => vec![(from.to_string(), t)],
-                _ => return bad("belo debitaría algo distinto de lo cotizado"),
-            },
-            None => vec![(from.to_string(), cents)],
-        };
-        let get = legs("credits", to)
+        match legs("debits", from, true) {
+            Some(t) if t == cents => {}
+            Some(_) => return bad("belo debitaría algo distinto de lo pedido"),
+            None => return bad("belo no informó qué saldo se debita"),
+        }
+        // Lo que se recibe es aproximado: con más de 2 decimales se trunca hacia abajo.
+        let get = legs("credits", to, false)
             .or_else(|| {
                 ["receiveAmount", "toAmount"]
                     .iter()
@@ -584,19 +596,27 @@ impl<A: BeloApi> BeloWallet<A> {
         let Some(get_cents) = get else {
             return bad("belo no informó cuánto se recibe");
         };
-        let s = |k: &str| d[k].as_str().unwrap_or("?");
+        let expires_at = d["expiresAt"].as_str().and_then(parse_iso);
+        let Some(expires_at) = expires_at.filter(|t| *t > now()) else {
+            return bad("belo no informó un vencimiento vigente");
+        };
+        let fee = d["fee"]
+            .as_str()
+            .filter(|f| dec_to_cents(f, false).is_some());
+        let rate = d["exchangeRate"]
+            .as_str()
+            .filter(|r| dec_to_cents(r, false).is_some());
+        let (Some(fee), Some(rate)) = (fee, rate) else {
+            return bad("belo no informó la comisión o la tasa");
+        };
         Ok(SwapQuote {
             id: id.into(),
-            expires_at: d["expiresAt"]
-                .as_str()
-                .and_then(parse_iso)
-                .filter(|t| *t > now())
-                .unwrap_or(now() + TTL_SECS),
-            rate: s("exchangeRate").chars().take(40).collect(),
-            fee: s("fee").chars().take(40).collect(),
+            expires_at,
+            rate: rate.chars().take(40).collect(),
+            fee: fee.chars().take(40).collect(),
             pay_cents: cents,
             get_cents,
-            debits,
+            debits: vec![(from.to_string(), cents)],
         })
     }
 
@@ -666,6 +686,17 @@ impl AnyWallet {
             AnyWallet::Belo(w) => w.balance().await,
             #[cfg(test)]
             AnyWallet::Fake(w) => w.balance().await,
+        }
+    }
+
+    /// Saldo de una moneda, si se sabe. El simulado solo lleva USDC: del resto no sabe (None).
+    pub async fn balance_of(&self, st: &Store, cur: &str) -> Result<Option<i64>, WalletError> {
+        match self {
+            AnyWallet::Sim if cur == "USDC" => self.balance(st).await.map(Some),
+            AnyWallet::Sim => Ok(None),
+            AnyWallet::Belo(w) => w.balance_of(cur).await.map(Some),
+            #[cfg(test)]
+            AnyWallet::Fake(w) => w.balance_of(cur).await.map(Some),
         }
     }
 
@@ -954,6 +985,8 @@ pub struct FakeState {
     pub rate: Option<String>,
     /// El próximo preview de swap devuelve que se recibe esto (belo empeoró la tasa).
     pub swap_get: Option<String>,
+    /// El preview de swap sale sin este campo de `data`.
+    pub swap_drop: Option<String>,
 }
 
 #[cfg(test)]
@@ -983,7 +1016,8 @@ impl BeloApi for FakeBelo {
             "belo_get_balances" => Ok(json!({"data": [
                 {"currencyCode": "USDT", "available": "9.000000"},
                 {"currencyCode": "USDC", "available": s.usdc,
-                 "yield": s.rate.as_ref().map(|r| json!({"rate": r}))}]})),
+                 "yield": s.rate.as_ref().map(|r| json!({"rate": r}))},
+                {"currencyCode": "ARGt", "available": "1000000.00"}]})),
             "belo_preview_transfer" => {
                 let id = format!("00000000-0000-4000-8000-{:012}", s.txs.len() + 1);
                 let amount = s
@@ -1009,12 +1043,14 @@ impl BeloApi for FakeBelo {
                 });
                 s.txs
                     .insert(id.clone(), (pay.clone(), "preview".into(), None));
-                Ok(
-                    json!({"data": {"id": id, "fee": "0.00", "exchangeRate": "1000.00",
+                let mut d = json!({"id": id, "fee": "0.00", "exchangeRate": "1000.00",
                                    "expiresAt": iso_utc(now() + TTL_SECS),
                                    "debits": [{"currency": from, "amount": pay}],
-                                   "credits": [{"currency": to, "amount": get}]}}),
-                )
+                                   "credits": [{"currency": to, "amount": get}]});
+                if let Some(k) = &s.swap_drop {
+                    d.as_object_mut().unwrap().remove(k);
+                }
+                Ok(json!({ "data": d }))
             }
             "belo_confirm_transfer" | "belo_confirm_swap" => {
                 let id = a["transactionId"].as_str().unwrap();

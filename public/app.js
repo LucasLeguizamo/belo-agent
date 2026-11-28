@@ -24,12 +24,12 @@ function render(s) {
   const left = (p) => { const m = Math.max(0, Math.floor((p.expires_at * 1000 - Date.now()) / 60000)); return ` · vence en ${m} min`; };
   $("#pending").innerHTML = s.proposals.length ? [...s.proposals].reverse().map((p) => `
     <div class="card ${p.status}"><span class="tag ${p.status}">${label[p.status]}</span> <span class="mut">${esc(p.agent)}${p.status === "pending_human" || p.status === "awaiting_belo" ? left(p) : ""}${p.note && (p.status === "review" || p.status === "rejected") ? `<br><span class="${p.status}">${esc(p.note)}</span>` : ""}</span><br>
-      ${p.kind === "conversion" ? `<b>${esc(cur(p.swap_from))} → ${esc(cur(p.swap_to))}</b> · ${(p.swap_cents / 100).toFixed(2)} ${esc(cur(p.swap_from))}<br>
-      <span class="mut">Recibís ≈ ${(p.swap_get_cents / 100).toFixed(2)} ${esc(cur(p.swap_to))} · tasa ${esc(p.swap_rate)} · comisión ${esc(p.swap_fee)} · vence ${new Date(p.expires_at * 1000).toLocaleTimeString()}</span><br>` : `<b>${p.quantity} × ${esc(p.ticket_type)}</b> · ${esc(p.event_name)}<br>
+      ${p.kind === "conversion" ? `<b>${esc(cur(p.swap_from))} → ${esc(cur(p.swap_to))}</b> · ${esc(p.swap_amount)} ${esc(cur(p.swap_from))}<br>
+      <span class="mut">Recibís ≈ ${esc(p.swap_get)} ${esc(cur(p.swap_to))} (puede variar hasta 1 %) · tasa ${esc(p.swap_rate)} · comisión ${esc(p.swap_fee)} · vence ${new Date(p.expires_at * 1000).toLocaleTimeString()}</span><br>` : `<b>${p.quantity} × ${esc(p.ticket_type)}</b> · ${esc(p.event_name)}<br>
       <span class="mut">${cop(p.total_cop)} = ${usd(p.total_cents)}</span><br>`}
-      <span class="mut">Por qué: ${esc(p.reason)}</span>
+      <span class="mut">Lo que dice el agente: ${esc(p.reason)}</span>
       ${p.why_approval && p.status === "pending_human" ? `<br><span class="pendiente">${esc(p.why_approval)}</span>` : ""}
-      ${p.status === "pending_human" ? `<div class="row"><button data-id="${p.id}" data-act="approve">Aprobar</button><button class="ghost" data-id="${p.id}" data-act="reject">Rechazar</button></div>` : ""}
+      ${p.status === "pending_human" ? `<div class="row"><button data-id="${p.id}" data-version="${p.version || 0}" data-act="approve">Aprobar</button><button class="ghost" data-id="${p.id}" data-act="reject">Rechazar</button></div>` : ""}
       ${p.status === "review" ? `<div class="row"><button class="ghost" data-id="${p.id}" data-act="close_review">Revisé en belo: no hubo movimiento</button></div>` : ""}
       ${p.status === "awaiting_belo" && p.approval_url ? `<div class="row"><a href="${esc(p.approval_url)}" target="_blank" rel="noopener">Confirmar en belo</a></div>` : ""}
       ${p.status === "awaiting_belo" && s.wallet.sim ? `<div class="row"><button data-id="${p.id}" data-act="confirm">Confirmar en belo (simulado)</button></div>` : ""}
@@ -58,7 +58,11 @@ async function api(url, init = {}) {
 const refresh = async () => { const r = await api("/api/state"); if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.status); render(await r.json()); };
 const post = (url, body) => api(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body ?? {}) });
 
-async function decide(id, action) { const r = await post(`/api/proposals/${id}/${action}`); if (r.ok) render(await r.json()); }
+// `version`: la cotización que vio la persona; si cambió, el servidor responde 409 y no convierte nada.
+async function decide(id, action, version) {
+  const r = await post(`/api/proposals/${id}/${action}`, { version });
+  if (r.ok) render(await r.json()); else { alert(await r.text()); refresh().catch(() => {}); }
+}
 
 function bubble(text, who) { const d = document.createElement("div"); d.className = "m " + who; d.textContent = text; $("#msgs").append(d); d.scrollIntoView(); return d; }
 
@@ -72,7 +76,7 @@ async function ask(q) {
   } finally { btn.disabled = false; refresh().catch(() => {}); }
 }
 
-$("#pending").onclick = (e) => { const b = e.target.closest("button[data-act]"); if (!b) return; if (b.dataset.act === "close_review" && !confirm("¿Revisaste en la app de belo que esta operación NO se cobró? Si se cobró, no la cierres.")) return; decide(+b.dataset.id, b.dataset.act); };
+$("#pending").onclick = (e) => { const b = e.target.closest("button[data-act]"); if (!b) return; if (b.dataset.act === "close_review" && !confirm("¿Revisaste en la app de belo que esta operación NO se cobró? Si se cobró, no la cierres.")) return; decide(+b.dataset.id, b.dataset.act, +b.dataset.version); };
 $("#send").onsubmit = (e) => { e.preventDefault(); const t = e.target.q; ask(t.value); t.value = ""; };
 $("#send").q.onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); $("#send").requestSubmit(); } };
 document.querySelectorAll("[data-q]").forEach((b) => (b.onclick = () => ask(b.dataset.q)));
