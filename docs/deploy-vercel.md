@@ -1,0 +1,40 @@
+# Deploy en Vercel (lo hacés vos)
+
+Nada de esto lo ejecuta el repo: crea recursos en tu cuenta. El código ya queda listo (`vercel.json`, `api/axum.rs`, `public/`).
+
+1. **Vincular el proyecto** (crea el proyecto en tu equipo):
+   ```bash
+   vercel link --scope <tu-equipo>
+   ```
+2. **Upstash Redis**: en el Marketplace de Vercel agregá *Upstash Redis* y conectalo al proyecto. Define `KV_REST_API_URL` y `KV_REST_API_TOKEN` (también sirven `UPSTASH_REDIS_REST_URL`/`_TOKEN`). Sin esto el estado vive en memoria y se pierde entre invocaciones.
+3. **Variables de entorno** (Production, y Preview si querés):
+   | Variable | Para qué |
+   |---|---|
+   | `ADMIN_TOKEN` | **Obligatoria.** Sin ella el panel responde 503. Generá una larga: `openssl rand -hex 24`. |
+   | `AGENT_TOKENS` | `Grok:tok1,Claude Desktop:tok2` (nombre:token). Sin tokens, nadie entra por `/mcp`. |
+   | `ANTHROPIC_API_KEY` | Solo para el chat del panel. |
+   | `BELO_MODE` | `sim` (lo único implementado). |
+   | `BELO_DESTINATION` | Destino fijo del pago. |
+   | `COP_PER_USD`, `FREETICKET_API` | Opcionales. |
+   ```bash
+   vercel env add ADMIN_TOKEN production
+   ```
+4. **Deploy**:
+   ```bash
+   vercel deploy --prod
+   ```
+   El runtime de Rust en Vercel está en beta; el primer build compila en frío y tarda.
+5. **Prueba rápida** (reemplazá `$URL` y los tokens):
+   ```bash
+   URL=https://<tu-proyecto>.vercel.app
+   curl -s -o /dev/null -w '%{http_code}\n' $URL/api/state                          # 401
+   curl -s $URL/api/state -H "authorization: Bearer $ADMIN_TOKEN" | head -c 200
+   curl -s -o /dev/null -w '%{http_code}\n' -X POST $URL/mcp -d '{}'                # 401
+   curl -s $URL/mcp -H "authorization: Bearer $AGENT_TOKEN" -H 'content-type: application/json' \
+     -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+   ```
+   Abrí `$URL` en el navegador: el panel pide el `ADMIN_TOKEN` y lo guarda en `localStorage`.
+
+Después, conectá agentes con [conectar-agentes.md](conectar-agentes.md).
+
+Notas: la función tiene `maxDuration` 120 s (el chat del panel hace varias llamadas a Claude). Si el estado en Upstash está ocupado más de ~5 s, la operación responde error y se reintenta.
