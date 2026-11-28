@@ -107,8 +107,23 @@ function render(s) {
     <div class="card"><span class="tag ${l.kind}">${l.kind}</span> <span class="mut">${esc(l.agent)} · ${new Date(l.ts * 1000).toLocaleTimeString()}</span><div style="margin-top:6px">${esc(l.text)}</div></div>`).join("") : '<div class="mut">Todavía nada.</div>';
 }
 
-const refresh = async () => render(await (await fetch("/api/state")).json());
-const post = (url, body) => fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body ?? {}) });
+// Token del panel (ADMIN_TOKEN) en localStorage; sesión de chat por pestaña (sessionStorage).
+const lget = (k) => { try { return localStorage.getItem(k) || ""; } catch { return ""; } };
+const sid = (() => { try { return sessionStorage.sid ||= crypto.randomUUID(); } catch { return "default"; } })();
+let asking = false;
+async function api(url, init = {}) {
+  const go = () => fetch(url, { ...init, headers: { ...init.headers, authorization: "Bearer " + lget("admin"), "x-session": sid } });
+  let r = await go();
+  if (r.status === 401 && !asking) {
+    asking = true;
+    const t = prompt("Token del panel (ADMIN_TOKEN):");
+    asking = false;
+    if (t) { try { localStorage.setItem("admin", t.trim()); } catch {} r = await go(); }
+  }
+  return r;
+}
+const refresh = async () => { const r = await api("/api/state"); if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.status); render(await r.json()); };
+const post = (url, body) => api(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body ?? {}) });
 
 async function decide(id, action) { const r = await post(`/api/proposals/${id}/${action}`); if (r.ok) render(await r.json()); }
 
@@ -121,7 +136,7 @@ async function ask(q) {
   try {
     const r = await post("/api/chat", { message: q });
     wait.textContent = r.ok ? (await r.json()).reply : "Error: " + (await r.text());
-  } finally { btn.disabled = false; refresh(); }
+  } finally { btn.disabled = false; refresh().catch(() => {}); }
 }
 
 $("#send").onsubmit = (e) => { e.preventDefault(); const t = e.target.q; ask(t.value); t.value = ""; };
@@ -132,7 +147,7 @@ $("#rules").onsubmit = async (e) => {
   const r = await post("/api/rules", { budget_cents: Math.round(f.budget.value * 100), auto_approve_max_cents: Math.round(f.auto.value * 100), max_tickets: +f.max.value, paused: f.paused.checked });
   if (r.ok) render(await r.json());
 };
-refresh();
+refresh().catch((e) => bubble("No se pudo abrir el panel: " + e.message, "a"));
 setInterval(() => refresh().catch(() => {}), 3000);
 </script>
 </body>

@@ -1,0 +1,436 @@
+//! Capa de reglas y control humano entre cualquier agente y belo. Router compartido por el servidor local y Vercel.
+pub mod agent;
+pub mod belo;
+pub mod engine;
+pub mod freeticket;
+pub mod mcp;
+pub mod policy;
+pub mod store;
+
+use axum::{
+    extract::{Path, Request, State},
+    http::{header, HeaderMap, StatusCode},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use engine::AppState;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::sync::{Arc, OnceLock};
+use store::Store;
+
+pub fn http() -> &'static reqwest::Client {
+    static C: OnceLock<reqwest::Client> = OnceLock::new();
+    C.get_or_init(reqwest::Client::new)
+}
+
+#[derive(Clone)]
+pub struct Ctx {
+    pub store: Arc<Store>,
+    /// Token del panel (`ADMIN_TOKEN`).
+    pub admin_token: Option<String>,
+    /// Agentes externos (`AGENT_TOKENS`), nombre → token.
+    // ponytail: tokens por env; tokens administrados desde el panel u OAuth, después.
+    pub agents: Arc<Vec<(String, String)>>,
+    pub on_vercel: bool,
+}
+
+impl Ctx {
+    pub fn from_env() -> Self {
+        let var = |k| std::env::var(k).ok().filter(|v| !v.is_empty());
+        Self {
+            store: Arc::new(Store::from_env()),
+            admin_token: var("ADMIN_TOKEN"),
+            agents: Arc::new(mcp::parse_tokens(&var("AGENT_TOKENS").unwrap_or_default())),
+            on_vercel: std::env::var_os("VERCEL").is_some(),
+        }
+    }
+}
+
+pub fn bearer(h: &HeaderMap) -> Option<&str> {
+    h.get(header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")
+}
+
+/// Comparación en tiempo constante (respecto del contenido).
+pub fn ct_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let mut d = (a.len() != b.len()) as u8;
+    for (i, x) in a.iter().enumerate() {
+        d |= x ^ b.get(i).copied().unwrap_or(0);
+    }
+    d == 0
+}
+
+/// Con token: tiene que coincidir. Sin token: solo se deja pasar en local (127.0.0.1); en Vercel, 503.
+fn panel_gate(c: &Ctx, h: &HeaderMap) -> Result<(), (StatusCode, &'static str)> {
+    match (&c.admin_token, c.on_vercel) {
+        (Some(t), _) if bearer(h).is_some_and(|g| ct_eq(g, t)) => Ok(()),
+        (Some(_), _) => Err((
+            StatusCode::UNAUTHORIZED,
+            "Falta o es inválido el ADMIN_TOKEN",
+        )),
+        (None, true) => Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Falta configurar ADMIN_TOKEN en Vercel: el panel queda cerrado hasta que lo definas",
+        )),
+        (None, false) => Ok(()),
+    }
+}
+
+async fn panel_auth(State(c): State<Ctx>, req: Request, next: Next) -> Response {
+    match panel_gate(&c, req.headers()) {
+        Ok(()) => next.run(req).await,
+        Err((code, msg)) => (code, Json(json!({ "error": msg }))).into_response(),
+    }
+}
+
+type Res = Result<Json<Value>, (StatusCode, String)>;
+
+fn bad_gateway(e: String) -> (StatusCode, String) {
+    (StatusCode::BAD_GATEWAY, e)
+}
+
+fn snapshot(st: &AppState) -> Value {
+    use belo::Wallet;
+    let mut v = serde_json::to_value(st).unwrap_or_default();
+    v["wallet"] = json!(belo::WalletView {
+        usdc_cents: st.wallet.balance(),
+        cop_per_usd: st.cop_per_usd,
+        sim: st.wallet.is_sim(),
+    });
+    v
+}
+
+/// Id de sesión de chat que manda el panel (`x-session`); solo caracteres seguros para una clave.
+fn session(h: &HeaderMap) -> String {
+    h.get("x-session")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.is_empty() && s.len() <= 64)
+        .filter(|s| {
+            s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        })
+        .unwrap_or("default")
+        .to_string()
+}
+
+async fn state(State(c): State<Ctx>) -> Res {
+    let v = c
+        .store
+        .with(|st| {
+            st.sweep();
+            snapshot(st)
+        })
+        .await
+        .map_err(bad_gateway)?;
+    Ok(Json(v))
+}
+
+async fn set_rules(State(c): State<Ctx>, Json(r): Json<policy::Rules>) -> Res {
+    if r.budget_cents < 0 || r.auto_approve_max_cents < 0 {
+        return Err((StatusCode::BAD_REQUEST, "Montos negativos".into()));
+    }
+    let v = c
+        .store
+        .with(|st| {
+            let t = format!(
+                "Cambiaste las reglas: presupuesto {}, compra sola hasta {}, máximo {} entradas{}.",
+                policy::usd(r.budget_cents),
+                policy::usd(r.auto_approve_max_cents),
+                r.max_tickets,
+                if r.paused { ", agente PAUSADO" } else { "" }
+            );
+            st.rules = r;
+            st.log("reglas", "Panel", t);
+            snapshot(st)
+        })
+        .await
+        .map_err(bad_gateway)?;
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct ChatIn {
+    message: String,
+}
+
+async fn chat(State(c): State<Ctx>, headers: HeaderMap, Json(m): Json<ChatIn>) -> Res {
+    let reply = agent::chat(&c.store, http(), &session(&headers), m.message)
+        .await
+        .map_err(bad_gateway)?;
+    Ok(Json(json!({ "reply": reply })))
+}
+
+async fn decide(
+    State(c): State<Ctx>,
+    headers: HeaderMap,
+    Path((id, action)): Path<(u64, String)>,
+) -> Res {
+    if !matches!(action.as_str(), "approve" | "reject" | "confirm") {
+        return Err((StatusCode::BAD_REQUEST, "Acción desconocida".into()));
+    }
+    // Antes de mover plata: un solo ejecutor por propuesta.
+    let confirming = action == "confirm";
+    if confirming && !c.store.claim_exec(id).await.map_err(bad_gateway)? {
+        return Err((
+            StatusCode::CONFLICT,
+            "Esa confirmación ya se está procesando".into(),
+        ));
+    }
+    let r = c
+        .store
+        .with(|st| {
+            match action.as_str() {
+                "approve" => st.approve(id),
+                "reject" => st.reject(id),
+                _ => st.confirm(id),
+            }
+            .map(|note| (note, snapshot(st)))
+        })
+        .await;
+    let (note, snap) = match r {
+        Ok(Ok(x)) => x,
+        Ok(Err(e)) => {
+            if confirming {
+                c.store.release_exec(id).await;
+            }
+            return Err((StatusCode::CONFLICT, e));
+        }
+        Err(e) => return Err(bad_gateway(e)), // no se sabe si guardó: la clave exec queda hasta que venza
+    };
+    // El agente del chat se entera en la próxima vuelta de su sesión.
+    c.store
+        .hist_push(
+            &session(&headers),
+            json!({"role": "user", "content": format!("[Panel] {note}")}),
+        )
+        .await
+        .map_err(bad_gateway)?;
+    Ok(Json(snap))
+}
+
+pub fn app(ctx: Ctx) -> Router {
+    let api = Router::new()
+        .route("/state", get(state))
+        .route("/rules", post(set_rules))
+        .route("/chat", post(chat))
+        .route("/proposals/{id}/{action}", post(decide))
+        .layer(middleware::from_fn_with_state(ctx.clone(), panel_auth));
+    Router::new()
+        .route(
+            "/",
+            get(|| async { Html(include_str!("../public/index.html")) }),
+        )
+        .route(
+            "/mcp",
+            post(mcp::handle).get(|| async { StatusCode::METHOD_NOT_ALLOWED }),
+        )
+        .nest("/api", api)
+        .with_state(ctx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::{to_bytes, Body};
+    use axum::http::Request as Req;
+    use tower::ServiceExt;
+
+    fn ctx(admin: Option<&str>, on_vercel: bool) -> Ctx {
+        Ctx {
+            store: Arc::new(Store::mem(AppState::from_env())),
+            admin_token: admin.map(Into::into),
+            agents: Arc::new(mcp::parse_tokens("Grok:tok1,Claude Desktop:tok2")),
+            on_vercel,
+        }
+    }
+
+    async fn send(
+        c: &Ctx,
+        method: &str,
+        uri: &str,
+        token: Option<&str>,
+        body: Value,
+    ) -> (StatusCode, HeaderMap, Value) {
+        let mut r = Req::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json");
+        if let Some(t) = token {
+            r = r.header("authorization", format!("Bearer {t}"));
+        }
+        let res = app(c.clone())
+            .oneshot(r.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap();
+        let (code, h) = (res.status(), res.headers().clone());
+        let bytes = to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        (
+            code,
+            h,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    fn rpc(method: &str, params: Value) -> Value {
+        json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+    }
+
+    #[tokio::test]
+    async fn mcp_without_or_with_unknown_token_is_401() {
+        let c = ctx(None, false);
+        let call = rpc(
+            "tools/call",
+            json!({"name": "proponer_compra", "arguments": {}}),
+        );
+        for tok in [None, Some("nope"), Some("")] {
+            let (code, h, v) = send(&c, "POST", "/mcp", tok, call.clone()).await;
+            assert_eq!(code, StatusCode::UNAUTHORIZED);
+            assert_eq!(h["www-authenticate"], "Bearer");
+            assert_eq!(v["error"]["code"], -32001);
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_initialize_and_tools_list_shape() {
+        let c = ctx(None, false);
+        let (code, _, v) = send(
+            &c,
+            "POST",
+            "/mcp",
+            Some("tok1"),
+            rpc("initialize", json!({"protocolVersion": "2025-06-18"})),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(v["result"]["protocolVersion"], "2025-06-18");
+        assert!(v["result"]["capabilities"]["tools"].is_object());
+        assert_eq!(v["result"]["serverInfo"]["name"], "belo-agent");
+        assert!(v["result"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("spending rules"));
+
+        let (_, _, v) = send(
+            &c,
+            "POST",
+            "/mcp",
+            Some("tok2"),
+            rpc("tools/list", json!({})),
+        )
+        .await;
+        let names: Vec<&str> = v["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        // Solo proponer y consultar: nada de aprobar, rechazar, confirmar, editar reglas ni pausar.
+        assert_eq!(
+            names,
+            [
+                "ver_reglas",
+                "buscar_eventos",
+                "ver_disponibilidad",
+                "proponer_compra",
+                "estado_compra"
+            ]
+        );
+        for t in v["result"]["tools"].as_array().unwrap() {
+            assert!(t["description"].is_string() && t["inputSchema"]["type"] == "object");
+        }
+
+        let (code, _, _) = send(
+            &c,
+            "POST",
+            "/mcp",
+            Some("tok1"),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        )
+        .await;
+        assert_eq!(code, StatusCode::ACCEPTED);
+        let (code, _, _) = send(&c, "GET", "/mcp", Some("tok1"), Value::Null).await;
+        assert_eq!(code, StatusCode::METHOD_NOT_ALLOWED);
+    }
+
+    #[tokio::test]
+    async fn mcp_tools_call_errors_and_agent_name() {
+        let c = ctx(None, false);
+        // Argumentos malos: isError, sin tocar la red.
+        let bad = rpc(
+            "tools/call",
+            json!({"name": "proponer_compra", "arguments": {"slug": "../x", "ticket_type_id": "t", "qty": 1, "reason": "r"}}),
+        );
+        let (_, _, v) = send(&c, "POST", "/mcp", Some("tok1"), bad).await;
+        assert_eq!(v["result"]["isError"], true);
+        let (_, _, v) = send(
+            &c,
+            "POST",
+            "/mcp",
+            Some("tok1"),
+            rpc(
+                "tools/call",
+                json!({"name": "aprobar_compra", "arguments": {"id": 1}}),
+            ),
+        )
+        .await;
+        assert_eq!(v["result"]["isError"], true);
+        // ver_reglas funciona; el agente queda registrado con su nombre en las propuestas.
+        let (_, _, v) = send(
+            &c,
+            "POST",
+            "/mcp",
+            Some("tok1"),
+            rpc("tools/call", json!({"name": "ver_reglas", "arguments": {}})),
+        )
+        .await;
+        assert_eq!(v["result"]["isError"], false);
+        assert!(v["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("budget"));
+        let mut h = HeaderMap::new();
+        h.insert(header::AUTHORIZATION, "Bearer tok2".parse().unwrap());
+        assert_eq!(mcp::authenticate(&c, &h).as_deref(), Some("Claude Desktop"));
+    }
+
+    #[tokio::test]
+    async fn panel_is_closed_on_vercel_without_admin_token() {
+        let (code, _, v) = send(&ctx(None, true), "GET", "/api/state", None, Value::Null).await;
+        assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(v["error"].as_str().unwrap().contains("ADMIN_TOKEN"));
+        // Local sin token: abierto (solo escucha en 127.0.0.1).
+        let (code, _, _) = send(&ctx(None, false), "GET", "/api/state", None, Value::Null).await;
+        assert_eq!(code, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn panel_requires_admin_token_when_set() {
+        let c = ctx(Some("secreto"), true);
+        let (code, _, _) = send(&c, "GET", "/api/state", None, Value::Null).await;
+        assert_eq!(code, StatusCode::UNAUTHORIZED);
+        let (code, _, _) = send(&c, "GET", "/api/state", Some("tok1"), Value::Null).await; // token de agente no sirve
+        assert_eq!(code, StatusCode::UNAUTHORIZED);
+        let (code, _, v) = send(&c, "GET", "/api/state", Some("secreto"), Value::Null).await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(v["wallet"]["sim"].as_bool().unwrap());
+    }
+
+    #[test]
+    fn parses_agent_tokens() {
+        let t = mcp::parse_tokens(" Grok:a , Claude Desktop:b:c,:x,y:,basura");
+        assert_eq!(
+            t,
+            [
+                ("Grok".into(), "a".into()),
+                ("Claude Desktop".into(), "b:c".into())
+            ]
+        );
+        assert!(ct_eq("abc", "abc") && !ct_eq("abc", "abd") && !ct_eq("abc", "abcd"));
+    }
+}
