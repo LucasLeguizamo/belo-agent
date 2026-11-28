@@ -229,7 +229,8 @@ impl AppState {
                 let p = &mut self.proposals[i];
                 p.status = Status::AwaitingBelo;
                 p.quote_id = Some(q.id);
-                p.approval_url = q.approval_url;
+                // El link lo muestra el panel como <a href>: solo https (nada de javascript:).
+                p.approval_url = safe_link(q.approval_url);
                 p.expires_at = q.expires_at;
                 let t = format!(
                     "{} × {} para {} ({}): esperando tu confirmación en belo.",
@@ -249,6 +250,19 @@ impl AppState {
     pub fn submit(&mut self, agent: &str, pr: Priced, reason: String) -> String {
         let now = belo::now();
         self.sweep_at(now);
+        // Reintento del agente (timeout, doble llamada): no abre una segunda cotización igual.
+        if let Some(d) = self.proposals.iter().find(|p| {
+            matches!(p.status, Status::PendingHuman | Status::AwaitingBelo)
+                && p.agent == agent
+                && p.event_slug == pr.event_slug
+                && p.ticket_type == pr.ticket_type
+                && p.quantity == pr.quantity
+        }) {
+            return format!(
+                "YA EXISTE la propuesta {} idéntica en estado {:?}: no se creó otra. Consultá su estado.",
+                d.id, d.status
+            );
+        }
         self.next_id += 1;
         let p = Proposal {
             id: self.next_id,
@@ -369,6 +383,14 @@ impl AppState {
         Ok(self.proposals[i].note.clone())
     }
 
+    pub fn status_of(&self, id: u64) -> String {
+        let s = self.proposals.iter().find(|p| p.id == id).map(|p| p.status);
+        serde_json::to_value(s)
+            .ok()
+            .and_then(|v| v.as_str().map(String::from))
+            .unwrap_or_default()
+    }
+
     /// Consulta para agentes externos.
     pub fn status(&mut self, id: u64) -> Option<Value> {
         self.sweep();
@@ -390,6 +412,10 @@ impl AppState {
             "paused": self.rules.paused,
         })
     }
+}
+
+fn safe_link(u: Option<String>) -> Option<String> {
+    u.filter(|u| u.starts_with("https://"))
 }
 
 /// Falla rápido al arrancar si la config no sirve.
@@ -452,6 +478,22 @@ pub async fn price(
     })
 }
 
+/// Slug de FreeTicket: evita path traversal venga del MCP o del chat del panel.
+pub fn is_slug(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 100
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn check_slug(s: &str) -> Result<(), String> {
+    if is_slug(s) {
+        Ok(())
+    } else {
+        Err("Slug inválido".into())
+    }
+}
+
 /// Punto de entrada común (chat del panel o MCP): el precio sale del servidor, después las reglas.
 pub async fn propose(
     st: &Store,
@@ -462,6 +504,7 @@ pub async fn propose(
     qty: &Value,
     reason: &str,
 ) -> Result<String, String> {
+    check_slug(slug)?;
     let qty = parse_qty(qty)?;
     let rate = st.with(|s| s.cop_per_usd).await?;
     let pr = price(http, rate, slug, tt_id, qty).await?; // sin estado tomado durante la red
@@ -483,12 +526,19 @@ pub async fn search_events(http: &reqwest::Client, q: &str, city: &str) -> Resul
 }
 
 pub async fn availability(http: &reqwest::Client, slug: &str) -> Result<Value, String> {
+    check_slug(slug)?;
     freeticket::availability(http, slug).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slug_rejects_traversal() {
+        assert!(is_slug("comedia-bogota_2026"));
+        assert!(!is_slug("../admin") && !is_slug("a/b") && !is_slug(""));
+    }
 
     fn state() -> AppState {
         AppState::new(
@@ -513,6 +563,13 @@ mod tests {
             quantity: 1,
             total_cop: cents * 40,
             total_cents: cents,
+        }
+    }
+
+    fn priced_tt(cents: i64, n: u32) -> Priced {
+        Priced {
+            ticket_type: format!("T{n}"),
+            ..priced(cents)
         }
     }
 
@@ -556,14 +613,14 @@ mod tests {
     #[test]
     fn budget_counts_pending_and_awaiting() {
         let mut s = state();
-        for _ in 0..3 {
-            s.submit("a", priced(3_000), "x".into()); // 9.000 esperando belo, spent = 0
+        for n in 0..3 {
+            s.submit("a", priced_tt(3_000, n), "x".into()); // 9.000 esperando belo, spent = 0
         }
-        s.submit("a", priced(2_000), "x".into()); // 11.000 > 10.000
+        s.submit("a", priced_tt(2_000, 9), "x".into()); // 11.000 > 10.000
         assert_eq!(s.proposals[3].status, Status::PendingHuman);
         assert!(s.proposals[3].why_approval.contains("presupuesto"));
         // lo pendiente también cuenta
-        s.submit("a", priced(500), "x".into());
+        s.submit("a", priced_tt(500, 8), "x".into());
         assert_eq!(s.proposals[4].status, Status::PendingHuman);
     }
 
@@ -571,7 +628,7 @@ mod tests {
     fn expiry_is_lazy() {
         let mut s = state();
         s.submit("a", priced(5_000), "x".into()); // PendingHuman
-        s.submit("a", priced(1_000), "x".into()); // AwaitingBelo
+        s.submit("a", priced_tt(1_000, 7), "x".into()); // AwaitingBelo
         let later = belo::now() + TTL_SECS + 1;
         s.sweep_at(later);
         assert_eq!(s.proposals[0].status, Status::Expired);
@@ -579,6 +636,24 @@ mod tests {
         assert!(s.approve(1).is_err());
         assert_eq!(s.inflight(None), (0, 0)); // liberan presupuesto
         assert_eq!(s.spent_cents, 0);
+    }
+
+    #[test]
+    fn duplicate_open_proposal_is_not_created_twice() {
+        let mut s = state();
+        s.submit("Grok", priced(2_000), "x".into());
+        let r = s.submit("Grok", priced(2_000), "retry".into());
+        assert!(r.starts_with("YA EXISTE"), "{r}");
+        assert_eq!(s.proposals.len(), 1);
+        s.submit("Otro", priced(2_000), "x".into()); // otro agente: propuesta propia
+        assert_eq!(s.proposals.len(), 2);
+    }
+
+    #[test]
+    fn approval_url_must_be_https() {
+        assert_eq!(safe_link(Some("javascript:alert(1)".into())), None);
+        assert_eq!(safe_link(Some("http://x".into())), None);
+        assert!(safe_link(Some("https://belo.app/a".into())).is_some());
     }
 
     #[test]

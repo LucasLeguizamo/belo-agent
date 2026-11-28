@@ -35,6 +35,11 @@ impl Store {
         })))
     }
 
+    /// Solo Upstash sirve para mover plata en serverless: la memoria no se comparte entre instancias.
+    pub fn is_durable(&self) -> bool {
+        matches!(self, Store::Redis { .. })
+    }
+
     pub fn from_env() -> Self {
         match (
             env(&["KV_REST_API_URL", "UPSTASH_REDIS_REST_URL"]),
@@ -152,6 +157,8 @@ async fn cmd(url: &str, token: &str, args: Value) -> Result<Value, String> {
     let res = crate::http()
         .post(url)
         .bearer_auth(token)
+        // por debajo del lock de 10 s: una llamada colgada no deja dos instancias escribiendo
+        .timeout(std::time::Duration::from_secs(4))
         .json(&args)
         .send()
         .await

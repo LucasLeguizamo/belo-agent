@@ -75,18 +75,11 @@ pub fn authenticate(c: &Ctx, headers: &HeaderMap) -> Option<String> {
     found
 }
 
-fn is_slug(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 100
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-}
-
 async fn call_tool(c: &Ctx, agent: &str, name: &str, a: &Value) -> Result<String, String> {
     let s = |k: &str| a[k].as_str().unwrap_or("").trim().to_string();
     let slug = || {
         let v = s("slug");
-        if is_slug(&v) {
+        if crate::engine::is_slug(&v) {
             Ok(v)
         } else {
             Err("slug inválido".to_string())
@@ -148,6 +141,16 @@ pub async fn handle(State(c): State<Ctx>, headers: HeaderMap, body: Bytes) -> Re
         return StatusCode::ACCEPTED.into_response(); // notificaciones (initialized, cancelled…)
     };
     let p = &msg["params"];
+    let touches_state = matches!(
+        p["name"].as_str(),
+        Some("ver_reglas" | "proponer_compra" | "estado_compra")
+    );
+    if msg["method"] == "tools/call" && touches_state && !c.money_ready() {
+        return reply(
+            StatusCode::SERVICE_UNAVAILABLE,
+            rpc_error(&id, -32002, crate::NO_STORE),
+        );
+    }
     let result = match msg["method"].as_str().unwrap_or("") {
         "initialize" => {
             let want = p["protocolVersion"].as_str().unwrap_or("");
