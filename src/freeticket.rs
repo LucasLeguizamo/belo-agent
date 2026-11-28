@@ -2,7 +2,8 @@
 use serde_json::{json, Value};
 
 fn base() -> String {
-    std::env::var("FREETICKET_API").unwrap_or_else(|_| "https://appfreeticket.com/api/public".into())
+    std::env::var("FREETICKET_API")
+        .unwrap_or_else(|_| "https://appfreeticket.com/api/public".into())
 }
 
 async fn get(http: &reqwest::Client, path: &str, query: &[(&str, &str)]) -> Result<Value, String> {

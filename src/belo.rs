@@ -27,7 +27,10 @@ impl Wallet {
 mod tests {
     #[test]
     fn rounds_up() {
-        let mut w = super::Wallet { usdc_cents: 5_000, cop_per_usd: 4_000 };
+        let mut w = super::Wallet {
+            usdc_cents: 5_000,
+            cop_per_usd: 4_000,
+        };
         assert_eq!(w.cop_to_cents(100_710), 2_518); // 25.1775 → 25.18
         assert_eq!(w.cop_to_cents(4_000), 100);
         assert!(w.charge(6_000, 1).is_err());
