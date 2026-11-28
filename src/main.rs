@@ -55,7 +55,11 @@ impl AppState {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        self.log.push(LogEntry { ts, kind: kind.into(), text });
+        self.log.push(LogEntry {
+            ts,
+            kind: kind.into(),
+            text,
+        });
     }
 }
 
@@ -117,31 +121,52 @@ async fn decide(State(c): State<Ctx>, Path((id, action)): Path<(u64, String)>) -
     let note = if action == "approve" {
         agent::execute(&mut st, p, "la aprobaste vos")
     } else {
-        let t = format!("Rechazaste la compra de {} × {} para {}. No se movió plata.", p.quantity, p.ticket_type, p.event_name);
+        let t = format!(
+            "Rechazaste la compra de {} × {} para {}. No se movió plata.",
+            p.quantity, p.ticket_type, p.event_name
+        );
         st.log("rechazada", t.clone());
         t
     };
     // El agente se entera en la próxima vuelta del chat.
-    st.history.push(json!({"role": "user", "content": format!("[Panel] {note}")}));
+    st.history
+        .push(json!({"role": "user", "content": format!("[Panel] {note}")}));
     Ok(snapshot(&st))
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let cop_per_usd = std::env::var("COP_PER_USD").ok().and_then(|v| v.parse().ok()).unwrap_or(4_000);
+    let cop_per_usd = std::env::var("COP_PER_USD")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4_000);
     let st = AppState {
-        rules: policy::Rules { budget_cents: 10_000, auto_approve_max_cents: 3_000, max_tickets: 4, paused: false },
-        wallet: belo::Wallet { usdc_cents: 15_000, cop_per_usd },
+        rules: policy::Rules {
+            budget_cents: 10_000,
+            auto_approve_max_cents: 3_000,
+            max_tickets: 4,
+            paused: false,
+        },
+        wallet: belo::Wallet {
+            usdc_cents: 15_000,
+            cop_per_usd,
+        },
         spent_cents: 0,
         pending: vec![],
         log: vec![],
         history: vec![],
         next_id: 0,
     };
-    let ctx = Ctx { st: Arc::new(Mutex::new(st)), http: reqwest::Client::new() };
+    let ctx = Ctx {
+        st: Arc::new(Mutex::new(st)),
+        http: reqwest::Client::new(),
+    };
 
     let app = Router::new()
-        .route("/", get(|| async { Html(include_str!("../static/index.html")) }))
+        .route(
+            "/",
+            get(|| async { Html(include_str!("../static/index.html")) }),
+        )
         .route("/api/state", get(state))
         .route("/api/rules", post(set_rules))
         .route("/api/chat", post(chat))
@@ -149,7 +174,7 @@ async fn main() -> anyhow::Result<()> {
         .with_state(ctx);
 
     let port = std::env::var("PORT").unwrap_or_else(|_| "8787".into());
-    let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{port}")).await?;
+    let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{port}")).await?;
     println!("belo-agent en http://localhost:{port}");
     axum::serve(listener, app).await?;
     Ok(())

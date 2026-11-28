@@ -20,10 +20,29 @@ El precio **nunca sale del modelo**: el servidor lo vuelve a leer de FreeTicket 
 
 ## Qué es real y qué está simulado
 
-- **Real:** el catálogo, las localidades, los precios y el cupo, leídos de la API pública de [FreeTicket](https://appfreeticket.com) (`/api/public`, solo lectura).
-- **Simulado:** la billetera Belo (saldo en USDC, cobro y tasa COP/USD) y la orden. No se usan datos reales de usuarios ni se mueve plata de verdad.
+| | Estado | Detalle |
+|---|---|---|
+| Catálogo, localidades, precios y cupo | **Real** | Leídos de la API pública de [FreeTicket](https://appfreeticket.com) (`/api/public`, solo lectura). |
+| Razonamiento del agente | **Real** | Claude por la Messages API, con uso de herramientas. |
+| Reglas, aprobación en el panel y explicaciones | **Real** | Código determinista en Rust, con tests. |
+| Billetera Belo (saldo USDC, cobro, tasa COP/USD) | **Simulada** | Saldo en memoria (150 USD al arrancar), tasa fija `COP_PER_USD` (4000 por defecto). No se conecta a Belo. |
+| Orden de compra en FreeTicket | **Simulada** | Se genera un código `FT-SIM-xxxx`; no se crea ninguna orden ni se paga. |
+| Estado (gastado, pendientes, historial) | **Solo en memoria** | Se pierde al reiniciar. |
 
-Para pasar a producción hay que reemplazar `belo::Wallet::charge` por el MCP o la API de Belo y crear la orden real con `POST /api/public/orders`, que devuelve un `checkoutUrl` para pagar con la tarjeta Belo.
+No se usan datos de usuarios reales ni se mueve plata de verdad.
+
+Hoy la aprobación humana es un botón en nuestro panel. Con Belo real, la persona confirmaría además en Belo con un código por correo: eso todavía no está implementado.
+
+## Próximos pasos (hacia Belo real)
+
+Belo expone un [MCP](docs/belo-mcp.md) en `https://b2b.belo.app/mcp` (OAuth, permisos "Consultar" y "Operar", movimiento de plata en dos pasos con link que vence a los 15 minutos). El plan para reemplazar la billetera simulada está en [`docs/expertos/plan.md`](docs/expertos/plan.md). En resumen:
+
+- Endurecer lo que ya existe: que aprobar vuelva a evaluar las reglas, que el presupuesto cuente pendientes, liberar el lock mientras se espera a Belo y escuchar solo en `127.0.0.1`.
+- Un `Wallet` con dos implementaciones (simulada y Belo real) elegibles con `BELO_MODE=sim|real`, y un estado "esperando confirmación en Belo" que suma al gasto solo cuando la operación se confirma.
+- El modelo nunca ve las herramientas de "Operar": el servidor cotiza con un destino fijo y compara monto, destino y moneda antes de mostrar el link.
+- Crear la orden real con `POST /api/public/orders`. Queda abierto cómo se paga en COP con plata de Belo.
+
+Pendientes que dependen de terceros (acceso al MCP desde nuestra red, nombres de las herramientas, cómo se entera el agente de la confirmación) están listados en el plan.
 
 ## Arquitectura
 
@@ -43,12 +62,12 @@ flowchart LR
 - `src/policy.rs`: las reglas (puras y con tests).
 - `src/belo.rs`: la billetera Belo simulada. La conversión redondea hacia arriba para no cobrar nunca de menos.
 - `src/freeticket.rs`: el cliente de la API pública de FreeTicket.
-- `src/agent.rs`: el loop de herramientas con Claude (`claude-opus-5-5`, HTTP directo a la Messages API).
+- `src/agent.rs`: el loop de herramientas con Claude (modelo `claude-opus-5-5`, HTTP directo a la Messages API).
 - `src/main.rs`: el servidor axum, con el panel en `static/index.html`.
 
 ## Correrlo
 
-Necesitás Rust 1.85 o posterior y una API key de Anthropic.
+Necesitás Rust estable reciente (se probó con 1.96) y una API key de Anthropic.
 
 ```bash
 cp .env.example .env   # poné tu ANTHROPIC_API_KEY
@@ -57,15 +76,25 @@ cargo run
 # abrí http://localhost:8787
 ```
 
+Variables (ver `.env.example`): `ANTHROPIC_API_KEY` (obligatoria), `PORT` (8787), `COP_PER_USD` (4000) y `FREETICKET_API` (la API pública de FreeTicket).
+
+Ojo: el panel no tiene autenticación. Corrélo solo en tu máquina y no en una red compartida.
+
 Tests: `cargo test`.
 
 ## Guion de demo (2 minutos)
 
-1. Mostrá las reglas: presupuesto de 100 USD, compra sola hasta 30 USD, máximo 4 entradas.
+Valores iniciales: presupuesto de 100 USD, compra sola hasta 30 USD, máximo 4 entradas por compra, saldo simulado de 150 USD. El resultado depende de los precios reales del catálogo.
+
+1. Mostrá las reglas en el panel.
 2. *"¿Qué hay de comedia en Bogotá?"*: el agente busca en el catálogo real.
 3. *"Comprá 1 entrada general para el más barato"*: entra en las reglas, se ejecuta y aparece la explicación con COP → USD.
 4. *"Comprá 4 entradas para el mismo show"*: supera los 30 USD y queda pendiente. La aprobás y se ejecuta.
 5. Pausá al agente y pedí otra compra: la rechaza y explica por qué.
+
+## Cómo se construyó
+
+En `.claude/agents/` están los subagentes expertos usados para construir y revisar el proyecto (seguridad de agentes que mueven plata, integración con el MCP de Belo, ingeniería Rust y demo). Sus diagnósticos están en [`docs/expertos/`](docs/expertos/).
 
 ## Licencia
 

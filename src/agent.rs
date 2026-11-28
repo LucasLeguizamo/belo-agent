@@ -38,8 +38,13 @@ fn tools() -> Value {
     ])
 }
 
-pub async fn chat(st: &mut AppState, http: &reqwest::Client, msg: String) -> Result<String, String> {
-    let key = std::env::var("ANTHROPIC_API_KEY").map_err(|_| "Falta ANTHROPIC_API_KEY".to_string())?;
+pub async fn chat(
+    st: &mut AppState,
+    http: &reqwest::Client,
+    msg: String,
+) -> Result<String, String> {
+    let key =
+        std::env::var("ANTHROPIC_API_KEY").map_err(|_| "Falta ANTHROPIC_API_KEY".to_string())?;
     st.history.push(json!({"role": "user", "content": msg}));
     // ponytail: tope fijo de pasos, sin compaction; alcanza para una demo.
     for _ in 0..10 {
@@ -62,13 +67,20 @@ pub async fn chat(st: &mut AppState, http: &reqwest::Client, msg: String) -> Res
         }
         let content = body["content"].clone();
         // El contenido va completo de vuelta (thinking y fallback incluidos), sin tocarlo.
-        st.history.push(json!({"role": "assistant", "content": content}));
+        st.history
+            .push(json!({"role": "assistant", "content": content}));
 
         match body["stop_reason"].as_str() {
             Some("tool_use") => {
                 let mut results = vec![];
-                for b in content.as_array().into_iter().flatten().filter(|b| b["type"] == "tool_use") {
-                    let out = run_tool(st, http, b["name"].as_str().unwrap_or(""), &b["input"]).await;
+                for b in content
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|b| b["type"] == "tool_use")
+                {
+                    let out =
+                        run_tool(st, http, b["name"].as_str().unwrap_or(""), &b["input"]).await;
                     let (text, is_error) = match out {
                         Ok(t) => (t, false),
                         Err(e) => (e, true),
@@ -93,11 +105,20 @@ pub async fn chat(st: &mut AppState, http: &reqwest::Client, msg: String) -> Res
     Ok("Me detuve: la tarea llevó demasiados pasos.".into())
 }
 
-async fn run_tool(st: &mut AppState, http: &reqwest::Client, name: &str, input: &Value) -> Result<String, String> {
+async fn run_tool(
+    st: &mut AppState,
+    http: &reqwest::Client,
+    name: &str,
+    input: &Value,
+) -> Result<String, String> {
     let s = |k: &str| input[k].as_str().unwrap_or("").to_string();
     match name {
-        "search_events" => Ok(freeticket::search(http, &s("q"), &s("city")).await?.to_string()),
-        "get_availability" => Ok(freeticket::availability(http, &s("slug")).await?.to_string()),
+        "search_events" => Ok(freeticket::search(http, &s("q"), &s("city"))
+            .await?
+            .to_string()),
+        "get_availability" => Ok(freeticket::availability(http, &s("slug"))
+            .await?
+            .to_string()),
         "get_wallet" => Ok(json!({
             "saldo_belo": usd(st.wallet.usdc_cents),
             "tasa_simulada_cop_por_usd": st.wallet.cop_per_usd,
@@ -115,9 +136,15 @@ async fn run_tool(st: &mut AppState, http: &reqwest::Client, name: &str, input: 
     }
 }
 
-async fn propose(st: &mut AppState, http: &reqwest::Client, input: &Value) -> Result<String, String> {
+async fn propose(
+    st: &mut AppState,
+    http: &reqwest::Client,
+    input: &Value,
+) -> Result<String, String> {
     let slug = input["slug"].as_str().ok_or("falta slug")?;
-    let tt_id = input["ticket_type_id"].as_str().ok_or("falta ticket_type_id")?;
+    let tt_id = input["ticket_type_id"]
+        .as_str()
+        .ok_or("falta ticket_type_id")?;
     let qty = input["quantity"].as_u64().ok_or("falta quantity")? as u32;
     let reason = input["reason"].as_str().unwrap_or("").to_string();
 
@@ -128,14 +155,21 @@ async fn propose(st: &mut AppState, http: &reqwest::Client, input: &Value) -> Re
         .into_iter()
         .flatten()
         .find_map(|d| {
-            d["ticketTypes"].as_array()?.iter().find(|t| t["id"] == tt_id).map(|t| (d, t))
+            d["ticketTypes"]
+                .as_array()?
+                .iter()
+                .find(|t| t["id"] == tt_id)
+                .map(|t| (d, t))
         })
         .ok_or("Esa localidad no existe en este evento")?;
     if tt["soldOut"] == true || tt["available"].as_u64().unwrap_or(0) < qty as u64 {
         return Err("No hay cupo suficiente en esa localidad".into());
     }
     if qty as u64 > tt["maxPerOrder"].as_u64().unwrap_or(u64::MAX) {
-        return Err(format!("FreeTicket permite máximo {} por orden", tt["maxPerOrder"]));
+        return Err(format!(
+            "FreeTicket permite máximo {} por orden",
+            tt["maxPerOrder"]
+        ));
     }
     let unit = tt["buyerTotal"].as_i64().ok_or("Localidad sin precio")?;
     let total_cop = unit * qty as i64;
@@ -155,19 +189,43 @@ async fn propose(st: &mut AppState, http: &reqwest::Client, input: &Value) -> Re
         why_approval: String::new(),
     };
 
-    match policy::evaluate(&st.rules, st.spent_cents, st.wallet.usdc_cents, total_cents, qty) {
-        Decision::Auto => Ok(format!("EJECUTADA. {}", execute(st, p, "automática, dentro de tus reglas"))),
+    match policy::evaluate(
+        &st.rules,
+        st.spent_cents,
+        st.wallet.usdc_cents,
+        total_cents,
+        qty,
+    ) {
+        Decision::Auto => Ok(format!(
+            "EJECUTADA. {}",
+            execute(st, p, "automática, dentro de tus reglas")
+        )),
         Decision::NeedsApproval(why) => {
             p.why_approval = why.clone();
-            st.log("pendiente", format!(
-                "Quiero comprar {} × {} para {} por {} ({}). Necesito tu aprobación: {why}",
-                qty, p.ticket_type, p.event_name, cop(total_cop), usd(total_cents)
-            ));
+            st.log(
+                "pendiente",
+                format!(
+                    "Quiero comprar {} × {} para {} por {} ({}). Necesito tu aprobación: {why}",
+                    qty,
+                    p.ticket_type,
+                    p.event_name,
+                    cop(total_cop),
+                    usd(total_cents)
+                ),
+            );
             st.pending.push(p);
-            Ok(format!("PENDIENTE de aprobación del usuario. Motivo: {why}"))
+            Ok(format!(
+                "PENDIENTE de aprobación del usuario. Motivo: {why}"
+            ))
         }
         Decision::Reject(why) => {
-            st.log("rechazada", format!("No compré {} × {} para {}: {why}", qty, p.ticket_type, p.event_name));
+            st.log(
+                "rechazada",
+                format!(
+                    "No compré {} × {} para {}: {why}",
+                    qty, p.ticket_type, p.event_name
+                ),
+            );
             Ok(format!("RECHAZADA por las reglas del usuario: {why}"))
         }
     }
@@ -178,7 +236,11 @@ pub fn execute(st: &mut AppState, p: Proposal, how: &str) -> String {
     let tx = match st.wallet.charge(p.total_cents, p.id) {
         Ok(tx) => tx,
         Err(e) => {
-            let t = format!("No pude pagar {} para {}: {e}.", usd(p.total_cents), p.event_name);
+            let t = format!(
+                "No pude pagar {} para {}: {e}.",
+                usd(p.total_cents),
+                p.event_name
+            );
             st.log("error", t.clone());
             return t;
         }
@@ -200,7 +262,7 @@ pub fn cop(n: i64) -> String {
     let s = n.abs().to_string();
     let mut out = String::new();
     for (i, ch) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push('.');
         }
         out.push(ch);
