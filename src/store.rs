@@ -19,6 +19,9 @@ pub enum Store {
 pub struct Mem {
     st: AppState,
     hist: HashMap<String, Vec<Value>>,
+    exec: std::collections::HashSet<u64>,
+    /// Tests: la próxima carga del estado falla (simula Upstash caído).
+    pub fail_next_load: bool,
 }
 
 fn env(names: &[&str]) -> Option<String> {
@@ -32,6 +35,8 @@ impl Store {
         Store::Mem(Box::new(Mutex::new(Mem {
             st,
             hist: HashMap::new(),
+            exec: Default::default(),
+            fail_next_load: false,
         })))
     }
 
@@ -58,7 +63,13 @@ impl Store {
     /// Cargar → mutar → guardar. La closure es síncrona: nunca se espera la red con el estado tomado.
     pub async fn with<R>(&self, f: impl FnOnce(&mut AppState) -> R) -> Result<R, String> {
         let (url, token) = match self {
-            Store::Mem(m) => return Ok(f(&mut m.lock().await.st)),
+            Store::Mem(m) => {
+                let mut m = m.lock().await;
+                if std::mem::take(&mut m.fail_next_load) {
+                    return Err("Upstash: fallo simulado".into());
+                }
+                return Ok(f(&mut m.st));
+            }
             Store::Redis { url, token } => (url, token),
         };
         let nonce = acquire(url, token).await?;
@@ -81,10 +92,10 @@ impl Store {
     }
 
     /// Antes de mover plata: `SET exec:{id} 1 NX EX 900`. false = otro ya lo está haciendo (o ya lo hizo).
-    /// En memoria el Mutex ya serializa y la propuesta cambia de estado, así que siempre da true.
     pub async fn claim_exec(&self, id: u64) -> Result<bool, String> {
-        let Store::Redis { url, token } = self else {
-            return Ok(true);
+        let (url, token) = match self {
+            Store::Mem(m) => return Ok(m.lock().await.exec.insert(id)),
+            Store::Redis { url, token } => (url, token),
         };
         let key = format!("belo-agent:exec:{id}");
         let r = cmd(url, token, json!(["SET", key, "1", "NX", "EX", EXEC_TTL])).await?;
@@ -93,8 +104,13 @@ impl Store {
 
     /// Si la ejecución falló sin mover plata, se libera para poder reintentar.
     pub async fn release_exec(&self, id: u64) {
-        if let Store::Redis { url, token } = self {
-            let _ = cmd(url, token, json!(["DEL", format!("belo-agent:exec:{id}")])).await;
+        match self {
+            Store::Mem(m) => {
+                m.lock().await.exec.remove(&id);
+            }
+            Store::Redis { url, token } => {
+                let _ = cmd(url, token, json!(["DEL", format!("belo-agent:exec:{id}")])).await;
+            }
         }
     }
 

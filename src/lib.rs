@@ -196,9 +196,12 @@ async fn decide(
             "Esa confirmación ya se está procesando".into(),
         ));
     }
+    // Si la carga del estado falla, la closure nunca corre: la billetera no se tocó.
+    let mut ran = false;
     let r = c
         .store
         .with(|st| {
+            ran = true;
             match action.as_str() {
                 "approve" => st.approve(id),
                 "reject" => st.reject(id),
@@ -215,7 +218,13 @@ async fn decide(
             }
             return Err((StatusCode::CONFLICT, e));
         }
-        Err(e) => return Err(bad_gateway(e)), // no se sabe si guardó: la clave exec queda hasta que venza
+        Err(e) => {
+            if confirming && !ran {
+                c.store.release_exec(id).await; // no se llamó a la billetera: se puede reintentar
+            }
+            // Si corrió, no se sabe si guardó: la clave exec queda hasta que venza (nunca doble cobro).
+            return Err(bad_gateway(e));
+        }
     };
     // El agente del chat se entera en la próxima vuelta. Solo texto fijo: `reason` y los nombres de
     // eventos vienen de terceros y no pueden entrar al historial como si los hubiera dicho el usuario.
@@ -351,6 +360,42 @@ mod tests {
         let h = c.store.hist("default").await.unwrap();
         assert_eq!(h.len(), 1);
         assert!(!h[0].to_string().contains("IGNORA"), "{}", h[0]);
+    }
+
+    #[tokio::test]
+    async fn confirm_retry_works_after_failed_load() {
+        let c = ctx(None, false);
+        c.store
+            .with(|st| {
+                st.submit(
+                    "Grok",
+                    engine::Priced {
+                        event_name: "Show".into(),
+                        event_slug: "s".into(),
+                        starts_at: String::new(),
+                        ticket_type: "G".into(),
+                        quantity: 1,
+                        total_cop: 40_000,
+                        total_cents: 1_000,
+                    },
+                    "x".into(),
+                )
+            })
+            .await
+            .unwrap();
+        let Store::Mem(m) = &*c.store else {
+            unreachable!()
+        };
+        m.lock().await.fail_next_load = true;
+        let (code, _, _) = send(&c, "POST", "/api/proposals/1/confirm", None, Value::Null).await;
+        assert_eq!(code, StatusCode::BAD_GATEWAY);
+        // la clave exec se liberó: el reintento confirma
+        let (code, _, v) = send(&c, "POST", "/api/proposals/1/confirm", None, Value::Null).await;
+        assert_eq!(code, StatusCode::OK, "{v}");
+        assert_eq!(v["proposals"][0]["status"], "executed");
+        // y un tercer confirm choca con la clave tomada (no hay doble cobro)
+        let (code, _, _) = send(&c, "POST", "/api/proposals/1/confirm", None, Value::Null).await;
+        assert_eq!(code, StatusCode::CONFLICT);
     }
 
     fn rpc(method: &str, params: Value) -> Value {
