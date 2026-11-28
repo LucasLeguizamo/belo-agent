@@ -1,5 +1,6 @@
 mod agent;
 mod belo;
+mod engine;
 mod freeticket;
 mod policy;
 
@@ -10,58 +11,11 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use serde::{Deserialize, Serialize};
+use engine::AppState;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use tokio::sync::Mutex;
-
-#[derive(Serialize)]
-pub struct AppState {
-    pub rules: policy::Rules,
-    pub wallet: belo::Wallet,
-    pub spent_cents: i64,
-    pub pending: Vec<Proposal>,
-    pub log: Vec<LogEntry>,
-    #[serde(skip)]
-    pub history: Vec<Value>,
-    #[serde(skip)]
-    pub next_id: u64,
-}
-
-#[derive(Serialize, Clone)]
-pub struct Proposal {
-    pub id: u64,
-    pub event_name: String,
-    pub event_slug: String,
-    pub starts_at: String,
-    pub ticket_type: String,
-    pub quantity: u32,
-    pub total_cop: i64,
-    pub total_cents: i64,
-    pub reason: String,
-    pub why_approval: String,
-}
-
-#[derive(Serialize)]
-pub struct LogEntry {
-    pub ts: u64,
-    pub kind: String,
-    pub text: String,
-}
-
-impl AppState {
-    pub fn log(&mut self, kind: &str, text: String) {
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        self.log.push(LogEntry {
-            ts,
-            kind: kind.into(),
-            text,
-        });
-    }
-}
 
 // ponytail: un solo Mutex global, en memoria; una conversación a la vez. Persistir/separar por usuario si sale de la demo.
 #[derive(Clone)]
@@ -73,11 +27,19 @@ struct Ctx {
 type Res = Result<Json<Value>, (StatusCode, String)>;
 
 fn snapshot(st: &AppState) -> Json<Value> {
-    Json(serde_json::to_value(st).unwrap_or_default())
+    let mut v = serde_json::to_value(st).unwrap_or_default();
+    v["wallet"] = json!(belo::WalletView {
+        usdc_cents: st.wallet.balance(),
+        cop_per_usd: st.cop_per_usd,
+        sim: st.wallet.is_sim(),
+    });
+    Json(v)
 }
 
 async fn state(State(c): State<Ctx>) -> Json<Value> {
-    snapshot(&*c.st.lock().await)
+    let mut st = c.st.lock().await;
+    st.sweep();
+    snapshot(&st)
 }
 
 async fn set_rules(State(c): State<Ctx>, Json(r): Json<policy::Rules>) -> Res {
@@ -93,7 +55,7 @@ async fn set_rules(State(c): State<Ctx>, Json(r): Json<policy::Rules>) -> Res {
         if r.paused { ", agente PAUSADO" } else { "" }
     );
     st.rules = r;
-    st.log("reglas", t);
+    st.log("reglas", "Panel", t);
     Ok(snapshot(&st))
 }
 
@@ -103,8 +65,7 @@ struct ChatIn {
 }
 
 async fn chat(State(c): State<Ctx>, Json(m): Json<ChatIn>) -> Res {
-    let mut st = c.st.lock().await;
-    let reply = agent::chat(&mut st, &c.http, m.message)
+    let reply = agent::chat(&c.st, &c.http, m.message)
         .await
         .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
     Ok(Json(json!({ "reply": reply })))
@@ -112,23 +73,14 @@ async fn chat(State(c): State<Ctx>, Json(m): Json<ChatIn>) -> Res {
 
 async fn decide(State(c): State<Ctx>, Path((id, action)): Path<(u64, String)>) -> Res {
     let mut st = c.st.lock().await;
-    let i = st
-        .pending
-        .iter()
-        .position(|p| p.id == id)
-        .ok_or((StatusCode::NOT_FOUND, "No existe esa propuesta".into()))?;
-    let p = st.pending.remove(i);
-    let note = if action == "approve" {
-        agent::execute(&mut st, p, "la aprobaste vos")
-    } else {
-        let t = format!(
-            "Rechazaste la compra de {} × {} para {}. No se movió plata.",
-            p.quantity, p.ticket_type, p.event_name
-        );
-        st.log("rechazada", t.clone());
-        t
-    };
-    // El agente se entera en la próxima vuelta del chat.
+    let note = match action.as_str() {
+        "approve" => st.approve(id),
+        "reject" => st.reject(id),
+        "confirm" => st.confirm(id),
+        _ => return Err((StatusCode::BAD_REQUEST, "Acción desconocida".into())),
+    }
+    .map_err(|e| (StatusCode::CONFLICT, e))?;
+    // El agente del panel se entera en la próxima vuelta del chat.
     st.history
         .push(json!({"role": "user", "content": format!("[Panel] {note}")}));
     Ok(snapshot(&st))
@@ -140,23 +92,27 @@ async fn main() -> anyhow::Result<()> {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(4_000);
-    let st = AppState {
-        rules: policy::Rules {
+    let wallet: Box<dyn belo::Wallet> = match std::env::var("BELO_MODE").as_deref() {
+        Ok("sim") | Err(_) => Box::new(belo::SimWallet::new(15_000)),
+        Ok("real") => {
+            anyhow::bail!("BELO_MODE=real todavía no está implementado: usá BELO_MODE=sim")
+        }
+        Ok(m) => anyhow::bail!("BELO_MODE desconocido: {m} (sim|real)"),
+    };
+    // Fijo por config: nunca sale del modelo ni de un agente externo.
+    let destination =
+        std::env::var("BELO_DESTINATION").unwrap_or_else(|_| "sim-caja-freeticket".into());
+    let st = AppState::new(
+        policy::Rules {
             budget_cents: 10_000,
             auto_approve_max_cents: 3_000,
             max_tickets: 4,
             paused: false,
         },
-        wallet: belo::Wallet {
-            usdc_cents: 15_000,
-            cop_per_usd,
-        },
-        spent_cents: 0,
-        pending: vec![],
-        log: vec![],
-        history: vec![],
-        next_id: 0,
-    };
+        wallet,
+        cop_per_usd,
+        destination,
+    );
     let ctx = Ctx {
         st: Arc::new(Mutex::new(st)),
         http: reqwest::Client::new(),

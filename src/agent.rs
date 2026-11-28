@@ -1,7 +1,8 @@
 //! Loop de tool use contra la Messages API de Claude (HTTP directo: no hay SDK oficial de Rust).
-use crate::policy::{self, usd, Decision};
-use crate::{freeticket, AppState, Proposal};
+use crate::engine::{self, AppState, Status, PANEL_AGENT};
+use crate::policy::usd;
 use serde_json::{json, Value};
+use tokio::sync::Mutex;
 
 const MODEL: &str = "claude-opus-5-5";
 
@@ -38,16 +39,21 @@ fn tools() -> Value {
     ])
 }
 
+/// No se retiene el Mutex durante las llamadas a Claude ni a FreeTicket: el panel sigue respondiendo.
 pub async fn chat(
-    st: &mut AppState,
+    st: &Mutex<AppState>,
     http: &reqwest::Client,
     msg: String,
 ) -> Result<String, String> {
     let key =
         std::env::var("ANTHROPIC_API_KEY").map_err(|_| "Falta ANTHROPIC_API_KEY".to_string())?;
-    st.history.push(json!({"role": "user", "content": msg}));
+    st.lock()
+        .await
+        .history
+        .push(json!({"role": "user", "content": msg}));
     // ponytail: tope fijo de pasos, sin compaction; alcanza para una demo.
     for _ in 0..10 {
+        let history = st.lock().await.history.clone();
         let res = http
             .post("https://api.anthropic.com/v1/messages")
             .header("x-api-key", &key)
@@ -55,7 +61,7 @@ pub async fn chat(
             .header("anthropic-beta", "server-side-fallback-2026-07-01")
             .json(&json!({
                 "model": MODEL, "max_tokens": 16000, "system": SYSTEM,
-                "tools": tools(), "messages": st.history, "fallbacks": "default",
+                "tools": tools(), "messages": history, "fallbacks": "default",
             }))
             .send()
             .await
@@ -67,7 +73,9 @@ pub async fn chat(
         }
         let content = body["content"].clone();
         // El contenido va completo de vuelta (thinking y fallback incluidos), sin tocarlo.
-        st.history
+        st.lock()
+            .await
+            .history
             .push(json!({"role": "assistant", "content": content}));
 
         match body["stop_reason"].as_str() {
@@ -87,7 +95,10 @@ pub async fn chat(
                     };
                     results.push(json!({"type": "tool_result", "tool_use_id": b["id"], "content": text, "is_error": is_error}));
                 }
-                st.history.push(json!({"role": "user", "content": results}));
+                st.lock()
+                    .await
+                    .history
+                    .push(json!({"role": "user", "content": results}));
             }
             Some("refusal") => return Ok("No puedo ayudar con ese pedido.".into()),
             _ => {
@@ -106,156 +117,49 @@ pub async fn chat(
 }
 
 async fn run_tool(
-    st: &mut AppState,
+    st: &Mutex<AppState>,
     http: &reqwest::Client,
     name: &str,
     input: &Value,
 ) -> Result<String, String> {
     let s = |k: &str| input[k].as_str().unwrap_or("").to_string();
     match name {
-        "search_events" => Ok(freeticket::search(http, &s("q"), &s("city"))
+        "search_events" => Ok(engine::search_events(http, &s("q"), &s("city"))
             .await?
             .to_string()),
-        "get_availability" => Ok(freeticket::availability(http, &s("slug"))
-            .await?
-            .to_string()),
-        "get_wallet" => Ok(json!({
-            "saldo_belo": usd(st.wallet.usdc_cents),
-            "tasa_simulada_cop_por_usd": st.wallet.cop_per_usd,
-            "presupuesto": usd(st.rules.budget_cents),
-            "gastado": usd(st.spent_cents),
-            "queda": usd(st.rules.budget_cents - st.spent_cents),
-            "compra_sin_preguntar_hasta": usd(st.rules.auto_approve_max_cents),
-            "max_entradas_por_compra": st.rules.max_tickets,
-            "pausado": st.rules.paused,
-            "pendientes": st.pending.len(),
-        })
-        .to_string()),
-        "propose_purchase" => propose(st, http, input).await,
+        "get_availability" => Ok(engine::availability(http, &s("slug")).await?.to_string()),
+        "get_wallet" => {
+            let mut st = st.lock().await;
+            st.sweep();
+            let n = |x: Status| st.proposals.iter().filter(|p| p.status == x).count();
+            Ok(json!({
+                "saldo_belo": usd(st.wallet.balance()),
+                "tasa_simulada_cop_por_usd": st.cop_per_usd,
+                "presupuesto": usd(st.rules.budget_cents),
+                "gastado": usd(st.spent_cents),
+                "queda": usd(st.rules.budget_cents - st.spent_cents),
+                "compra_sin_preguntar_hasta": usd(st.rules.auto_approve_max_cents),
+                "max_entradas_por_compra": st.rules.max_tickets,
+                "pausado": st.rules.paused,
+                "pendientes_de_aprobacion": n(Status::PendingHuman),
+                "esperando_confirmacion_en_belo": n(Status::AwaitingBelo),
+            })
+            .to_string())
+        }
+        "propose_purchase" => {
+            engine::propose(
+                st,
+                http,
+                PANEL_AGENT,
+                &s("slug"),
+                &s("ticket_type_id"),
+                &input["quantity"],
+                &s("reason"),
+            )
+            .await
+        }
         _ => Err(format!("Herramienta desconocida: {name}")),
     }
-}
-
-async fn propose(
-    st: &mut AppState,
-    http: &reqwest::Client,
-    input: &Value,
-) -> Result<String, String> {
-    let slug = input["slug"].as_str().ok_or("falta slug")?;
-    let tt_id = input["ticket_type_id"]
-        .as_str()
-        .ok_or("falta ticket_type_id")?;
-    let qty = input["quantity"].as_u64().ok_or("falta quantity")? as u32;
-    let reason = input["reason"].as_str().unwrap_or("").to_string();
-
-    // El precio sale de FreeTicket, nunca del modelo.
-    let av = freeticket::availability(http, slug).await?;
-    let (date, tt) = av["dates"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find_map(|d| {
-            d["ticketTypes"]
-                .as_array()?
-                .iter()
-                .find(|t| t["id"] == tt_id)
-                .map(|t| (d, t))
-        })
-        .ok_or("Esa localidad no existe en este evento")?;
-    if tt["soldOut"] == true || tt["available"].as_u64().unwrap_or(0) < qty as u64 {
-        return Err("No hay cupo suficiente en esa localidad".into());
-    }
-    if qty as u64 > tt["maxPerOrder"].as_u64().unwrap_or(u64::MAX) {
-        return Err(format!(
-            "FreeTicket permite máximo {} por orden",
-            tt["maxPerOrder"]
-        ));
-    }
-    let unit = tt["buyerTotal"].as_i64().ok_or("Localidad sin precio")?;
-    let total_cop = unit * qty as i64;
-    let total_cents = st.wallet.cop_to_cents(total_cop);
-
-    st.next_id += 1;
-    let mut p = Proposal {
-        id: st.next_id,
-        event_name: freeticket::event_name(http, slug).await?,
-        event_slug: slug.into(),
-        starts_at: date["startsAt"].as_str().unwrap_or("").into(),
-        ticket_type: tt["name"].as_str().unwrap_or("").into(),
-        quantity: qty,
-        total_cop,
-        total_cents,
-        reason,
-        why_approval: String::new(),
-    };
-
-    match policy::evaluate(
-        &st.rules,
-        st.spent_cents,
-        st.wallet.usdc_cents,
-        total_cents,
-        qty,
-    ) {
-        Decision::Auto => Ok(format!(
-            "EJECUTADA. {}",
-            execute(st, p, "automática, dentro de tus reglas")
-        )),
-        Decision::NeedsApproval(why) => {
-            p.why_approval = why.clone();
-            st.log(
-                "pendiente",
-                format!(
-                    "Quiero comprar {} × {} para {} por {} ({}). Necesito tu aprobación: {why}",
-                    qty,
-                    p.ticket_type,
-                    p.event_name,
-                    cop(total_cop),
-                    usd(total_cents)
-                ),
-            );
-            st.pending.push(p);
-            Ok(format!(
-                "PENDIENTE de aprobación del usuario. Motivo: {why}"
-            ))
-        }
-        Decision::Reject(why) => {
-            st.log(
-                "rechazada",
-                format!(
-                    "No compré {} × {} para {}: {why}",
-                    qty, p.ticket_type, p.event_name
-                ),
-            );
-            Ok(format!("RECHAZADA por las reglas del usuario: {why}"))
-        }
-    }
-}
-
-/// Mueve la plata y deja la explicación en la actividad.
-pub fn execute(st: &mut AppState, p: Proposal, how: &str) -> String {
-    let tx = match st.wallet.charge(p.total_cents, p.id) {
-        Ok(tx) => tx,
-        Err(e) => {
-            let t = format!(
-                "No pude pagar {} para {}: {e}.",
-                usd(p.total_cents),
-                p.event_name
-            );
-            st.log("error", t.clone());
-            return t;
-        }
-    };
-    st.spent_cents += p.total_cents;
-    // ponytail: orden simulada; la real es POST /api/public/orders + pagar el checkoutUrl con la tarjeta Belo.
-    let text = format!(
-        "Compré {} × {} para {} ({}). Pagué {} = {} de tu saldo USDC en Belo (tasa simulada {} COP/USD). \
-         Por qué: {}. Aprobación: {how}. Orden FT-SIM-{:04}, pago {tx}. Te quedan {} de presupuesto.",
-        p.quantity, p.ticket_type, p.event_name, p.starts_at.replace('T', " ").get(..16).unwrap_or(""),
-        cop(p.total_cop), usd(p.total_cents), st.wallet.cop_per_usd, p.reason, p.id,
-        usd(st.rules.budget_cents - st.spent_cents),
-    );
-    st.log("compra", text.clone());
-    text
 }
 
 pub fn cop(n: i64) -> String {
