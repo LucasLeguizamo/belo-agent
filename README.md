@@ -25,11 +25,14 @@ El precio **nunca sale del modelo**: el servidor lo vuelve a leer de FreeTicket 
 | Catálogo, localidades, precios y cupo | **Real** | Leídos de la API pública de [FreeTicket](https://appfreeticket.com) (`/api/public`, solo lectura). |
 | Razonamiento del agente | **Real** | Claude por la Messages API, con uso de herramientas. |
 | Reglas, aprobación en el panel y explicaciones | **Real** | Código determinista en Rust, con tests. |
-| Billetera Belo (saldo USDC, cobro, tasa COP/USD) | **Simulada** | Saldo en memoria (150 USD al arrancar), tasa fija `COP_PER_USD` (4000 por defecto). No se conecta a Belo. |
-| Orden de compra en FreeTicket | **Simulada** | Se genera un código `FT-SIM-xxxx`; no se crea ninguna orden ni se paga. |
+| Billetera Belo (saldo USDC, cobro) | **Real con `BELO_MODE=real`** | MCP de belo: cotiza, la persona aprueba en belo y se espera `success`. Con `sim` (default), saldo en memoria. La tasa COP/USD es fija (`COP_PER_USD`, 4000 por defecto). |
+| Saldo de entretenimiento | **Real con `BELO_MODE=real`** | Regla opcional: el presupuesto es un % de lo cobrado en belo en 30 días (depósitos y transferencias recibidas). Con `sim`, ingresos fijos (`SIM_INCOME_USD`, 1000). |
+| Entrada en FreeTicket | **Real con belo real + `FT_API_KEY`** | Cuando belo confirma el pago se registra la venta en FreeTicket (`POST /api/v1/sales`, pagada fuera de la plataforma) y el QR le llega a `FT_BUYER_EMAIL`. Una sola vez por compra. Sin eso, código `FT-SIM-xxxx`. |
 | Estado (gastado, pendientes, historial) | **Solo en memoria** | Se pierde al reiniciar. |
 
-No se usan datos de usuarios reales ni se mueve plata de verdad.
+Con `BELO_MODE=sim` (default) no se mueve plata de verdad.
+
+Skills para agentes con terminal: [`presupuesto-freelance`](.claude/skills/presupuesto-freelance/SKILL.md) (reparto de lo cobrado y saldo de entretenimiento) y [`salidas-freeticket`](.claude/skills/salidas-freeticket/SKILL.md) (comprar entradas con ese saldo).
 
 Hoy la aprobación humana es un botón en nuestro panel. Con Belo real, la persona confirmaría además en Belo con un código por correo: eso todavía no está implementado.
 
