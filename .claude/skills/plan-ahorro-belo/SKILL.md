@@ -34,6 +34,8 @@ Entrada: la ficha de `perfil-cliente` y el reparto de `presupuesto-freelance`. S
 
 ## Cálculos
 
+- Conectado por MCP (Grok, Instinct): para una meta, **no calcules el aporte ni los meses a mano**: llamá `simular_meta {monto_meta, ya_tengo?, meses | aporte_mensual}`. Con `meses` devuelve el aporte mensual necesario; con `aporte_mensual`, los meses necesarios. Trae el interés estimado con la tasa anual que informa belo (null y una nota si belo no informa tasa: no inventes una) y todo viene marcado como estimado. Para el fondo de emergencia usá el mismo tool con la meta de 3 o 6 meses de fijos. El resto de esta sección es el camino de Claude Code (CLI).
+
 - Todo en centavos enteros, montos como string decimal. Redondeá **para abajo** lo que se aparta y lo que se puede gastar.
 - No sumes ARS con USD sin una tasa. Para la tasa, cotizá una conversión (`belo swap` en el CLI, o la cotización del MCP de belo si el agente lo tiene conectado): cotizar no mueve plata. Sin ninguno de los dos, mostrá el plan solo en USD y pedile a la persona la tasa que ve en la app. Decí qué tasa usaste y cuándo vence.
 - Interés estimado de un mes = saldo × tasa anual ÷ 12, marcado como "estimado con la tasa de hoy".

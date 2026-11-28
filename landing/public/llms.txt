@@ -5,7 +5,7 @@
 ## Conectarse
 
 - MCP (Streamable HTTP, JSON): `POST <url del servidor>/mcp` con `Authorization: Bearer <token de agente>`. El servidor publica su propio índice en `/llms.txt`.
-- Herramientas: ver_finanzas, ver_guia, ver_reglas, buscar_eventos, ver_disponibilidad, proponer_compra, estado_compra.
+- Herramientas: ver_finanzas, ver_cobros, calcular_presupuesto, simular_meta, ver_guia, ver_reglas, buscar_eventos, ver_disponibilidad, proponer_compra, estado_compra.
 - [Cómo conectar Grok, Instinct o Claude](https://github.com/LucasLeguizamo/belo-agent/blob/main/docs/conectar-agentes.md)
 
 ## Guías (skills)

@@ -9,7 +9,7 @@ El presupuesto y el plan de ahorro salen de **este perfil**, no de un promedio g
 
 ## 1. Datos reales (no preguntes lo que belo ya sabe)
 
-- Agente conectado a belo-agent por MCP (Grok, Instinct): herramienta `ver_finanzas`.
+- Agente conectado a belo-agent por MCP (Grok, Instinct): herramienta `ver_finanzas` y, para ingreso promedio y regularidad, `ver_cobros {meses: 3}`: el servidor ya hace las cuentas por bloque de 30 días y devuelve `promedio` y `regularidad`. Usá esos valores tal cual en vez de dividir a mano.
 - Claude Code con el CLI de belo: `belo balances`, `belo vaults` y `belo txs` (ver skill `presupuesto-freelance`, paso 1).
 
 De ahí salen, sin preguntarle nada a la persona:
