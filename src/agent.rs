@@ -1,8 +1,9 @@
 //! Loop de tool use contra la Messages API de Claude (HTTP directo: no hay SDK oficial de Rust).
-use crate::engine::{self, AppState, Status, PANEL_AGENT};
+use crate::belo::Wallet;
+use crate::engine::{self, Status, PANEL_AGENT};
 use crate::policy::usd;
+use crate::store::Store;
 use serde_json::{json, Value};
-use tokio::sync::Mutex;
 
 const MODEL: &str = "claude-opus-5-5";
 
@@ -39,24 +40,34 @@ fn tools() -> Value {
     ])
 }
 
-/// No se retiene el Mutex durante las llamadas a Claude ni a FreeTicket: el panel sigue respondiendo.
+/// Una sesión de chat = un `sid` que manda el panel; así dos chats a la vez no se mezclan.
+/// No se retiene el estado durante las llamadas a Claude ni a FreeTicket: el panel sigue respondiendo.
 pub async fn chat(
-    st: &Mutex<AppState>,
+    st: &Store,
     http: &reqwest::Client,
+    sid: &str,
     msg: String,
 ) -> Result<String, String> {
     let key =
         std::env::var("ANTHROPIC_API_KEY").map_err(|_| "Falta ANTHROPIC_API_KEY".to_string())?;
-    st.lock()
-        .await
-        .history
-        .push(json!({"role": "user", "content": msg}));
+    let mut history = st.hist(sid).await?;
+    history.push(json!({"role": "user", "content": msg}));
+    let out = run(st, http, &key, &mut history).await;
+    st.put_hist(sid, &history).await?;
+    out
+}
+
+async fn run(
+    st: &Store,
+    http: &reqwest::Client,
+    key: &str,
+    history: &mut Vec<Value>,
+) -> Result<String, String> {
     // ponytail: tope fijo de pasos, sin compaction; alcanza para una demo.
     for _ in 0..10 {
-        let history = st.lock().await.history.clone();
         let res = http
             .post("https://api.anthropic.com/v1/messages")
-            .header("x-api-key", &key)
+            .header("x-api-key", key)
             .header("anthropic-version", "2023-06-01")
             .header("anthropic-beta", "server-side-fallback-2026-07-01")
             .json(&json!({
@@ -73,10 +84,7 @@ pub async fn chat(
         }
         let content = body["content"].clone();
         // El contenido va completo de vuelta (thinking y fallback incluidos), sin tocarlo.
-        st.lock()
-            .await
-            .history
-            .push(json!({"role": "assistant", "content": content}));
+        history.push(json!({"role": "assistant", "content": content}));
 
         match body["stop_reason"].as_str() {
             Some("tool_use") => {
@@ -95,10 +103,7 @@ pub async fn chat(
                     };
                     results.push(json!({"type": "tool_result", "tool_use_id": b["id"], "content": text, "is_error": is_error}));
                 }
-                st.lock()
-                    .await
-                    .history
-                    .push(json!({"role": "user", "content": results}));
+                history.push(json!({"role": "user", "content": results}));
             }
             Some("refusal") => return Ok("No puedo ayudar con ese pedido.".into()),
             _ => {
@@ -117,7 +122,7 @@ pub async fn chat(
 }
 
 async fn run_tool(
-    st: &Mutex<AppState>,
+    st: &Store,
     http: &reqwest::Client,
     name: &str,
     input: &Value,
@@ -129,22 +134,24 @@ async fn run_tool(
             .to_string()),
         "get_availability" => Ok(engine::availability(http, &s("slug")).await?.to_string()),
         "get_wallet" => {
-            let mut st = st.lock().await;
-            st.sweep();
-            let n = |x: Status| st.proposals.iter().filter(|p| p.status == x).count();
-            Ok(json!({
-                "saldo_belo": usd(st.wallet.balance()),
-                "tasa_simulada_cop_por_usd": st.cop_per_usd,
-                "presupuesto": usd(st.rules.budget_cents),
-                "gastado": usd(st.spent_cents),
-                "queda": usd(st.rules.budget_cents - st.spent_cents),
-                "compra_sin_preguntar_hasta": usd(st.rules.auto_approve_max_cents),
-                "max_entradas_por_compra": st.rules.max_tickets,
-                "pausado": st.rules.paused,
-                "pendientes_de_aprobacion": n(Status::PendingHuman),
-                "esperando_confirmacion_en_belo": n(Status::AwaitingBelo),
+            st.with(|st| {
+                st.sweep();
+                let n = |x: Status| st.proposals.iter().filter(|p| p.status == x).count();
+                json!({
+                    "saldo_belo": usd(st.wallet.balance()),
+                    "tasa_simulada_cop_por_usd": st.cop_per_usd,
+                    "presupuesto": usd(st.rules.budget_cents),
+                    "gastado": usd(st.spent_cents),
+                    "queda": usd(st.rules.budget_cents - st.spent_cents),
+                    "compra_sin_preguntar_hasta": usd(st.rules.auto_approve_max_cents),
+                    "max_entradas_por_compra": st.rules.max_tickets,
+                    "pausado": st.rules.paused,
+                    "pendientes_de_aprobacion": n(Status::PendingHuman),
+                    "esperando_confirmacion_en_belo": n(Status::AwaitingBelo),
+                })
+                .to_string()
             })
-            .to_string())
+            .await
         }
         "propose_purchase" => {
             engine::propose(

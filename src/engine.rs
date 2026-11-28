@@ -1,16 +1,16 @@
 //! Núcleo: estado, propuestas y reglas. Lo llaman por igual el chat del panel y (luego) el MCP.
 //! Un agente externo solo puede `propose` y consultar; aprobar/rechazar/confirmar/editar reglas es del panel.
 use crate::agent::cop;
-use crate::belo::{self, cop_to_cents, QuoteStatus, Wallet, TTL_SECS};
+use crate::belo::{self, cop_to_cents, QuoteStatus, SimWallet, Wallet, TTL_SECS};
 use crate::freeticket;
 use crate::policy::{self, usd, Decision};
-use serde::Serialize;
+use crate::store::Store;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::sync::Mutex;
 
 pub const PANEL_AGENT: &str = "Claude (panel)";
 
-#[derive(Serialize, Clone, Copy, PartialEq, Debug)]
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
     PendingHuman,
@@ -20,7 +20,7 @@ pub enum Status {
     Expired,
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct Proposal {
     pub id: u64,
     pub agent: String,
@@ -43,7 +43,7 @@ pub struct Proposal {
     pub approval_url: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub struct LogEntry {
     pub ts: u64,
     pub kind: String,
@@ -51,20 +51,19 @@ pub struct LogEntry {
     pub text: String,
 }
 
-#[derive(Serialize)]
+/// Todo el estado que se persiste (Upstash) o vive en memoria. La historia del chat va aparte, por sesión.
+#[derive(Serialize, Deserialize)]
 pub struct AppState {
     pub rules: policy::Rules,
-    #[serde(skip)]
-    pub wallet: Box<dyn Wallet>,
+    // ponytail: solo billetera simulada; con belo real pasa a enum/async (ver belo.rs).
+    pub wallet: SimWallet,
     pub cop_per_usd: i64,
+    /// Sale de la config, nunca se persiste.
     #[serde(skip)]
     pub destination: String,
     pub spent_cents: i64,
     pub proposals: Vec<Proposal>,
     pub log: Vec<LogEntry>,
-    #[serde(skip)]
-    pub history: Vec<serde_json::Value>,
-    #[serde(skip)]
     pub next_id: u64,
 }
 
@@ -82,7 +81,7 @@ pub struct Priced {
 impl AppState {
     pub fn new(
         rules: policy::Rules,
-        wallet: Box<dyn Wallet>,
+        wallet: SimWallet,
         cop_per_usd: i64,
         destination: String,
     ) -> Self {
@@ -94,9 +93,36 @@ impl AppState {
             spent_cents: 0,
             proposals: vec![],
             log: vec![],
-            history: vec![],
             next_id: 0,
         }
+    }
+
+    /// Config que no se persiste: se relee del entorno en cada carga.
+    pub fn apply_env(&mut self) {
+        self.cop_per_usd = std::env::var("COP_PER_USD")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(4_000);
+        // Fijo por config: nunca sale del modelo ni de un agente externo.
+        self.destination =
+            std::env::var("BELO_DESTINATION").unwrap_or_else(|_| "sim-caja-freeticket".into());
+    }
+
+    pub fn from_env() -> Self {
+        let mut s = Self::new(
+            policy::Rules {
+                budget_cents: 10_000,
+                auto_approve_max_cents: 3_000,
+                max_tickets: 4,
+                paused: false,
+            },
+            SimWallet::new(15_000),
+            4_000,
+            String::new(),
+        );
+        s.apply_env();
+        s
     }
 
     pub fn log(&mut self, kind: &str, agent: &str, text: String) {
@@ -344,7 +370,6 @@ impl AppState {
     }
 
     /// Consulta para agentes externos.
-    #[allow(dead_code)] // lo usa el endpoint MCP (próxima tarea)
     pub fn status(&mut self, id: u64) -> Option<Value> {
         self.sweep();
         self.proposals.iter().find(|p| p.id == id).map(|p| {
@@ -356,7 +381,6 @@ impl AppState {
         })
     }
 
-    #[allow(dead_code)] // lo usa el endpoint MCP (próxima tarea)
     pub fn rules_json(&self) -> Value {
         json!({
             "budget": usd(self.rules.budget_cents),
@@ -368,6 +392,15 @@ impl AppState {
     }
 }
 
+/// Falla rápido al arrancar si la config no sirve.
+pub fn config_check() -> Result<(), String> {
+    match std::env::var("BELO_MODE").as_deref() {
+        Ok("sim") | Err(_) => Ok(()),
+        Ok("real") => Err("BELO_MODE=real todavía no está implementado: usá BELO_MODE=sim".into()),
+        Ok(m) => Err(format!("BELO_MODE desconocido: {m} (sim|real)")),
+    }
+}
+
 pub fn parse_qty(v: &Value) -> Result<u32, String> {
     let n = v.as_i64().ok_or("quantity tiene que ser un entero")?;
     u32::try_from(n)
@@ -376,7 +409,7 @@ pub fn parse_qty(v: &Value) -> Result<u32, String> {
         .ok_or_else(|| format!("Cantidad inválida: {n}"))
 }
 
-/// Lee el precio real de FreeTicket (sin tocar el estado, así no se retiene el Mutex en la red).
+/// Lee el precio real de FreeTicket (sin tocar el estado).
 pub async fn price(
     http: &reqwest::Client,
     cop_per_usd: i64,
@@ -421,7 +454,7 @@ pub async fn price(
 
 /// Punto de entrada común (chat del panel o MCP): el precio sale del servidor, después las reglas.
 pub async fn propose(
-    st: &Mutex<AppState>,
+    st: &Store,
     http: &reqwest::Client,
     agent: &str,
     slug: &str,
@@ -430,22 +463,19 @@ pub async fn propose(
     reason: &str,
 ) -> Result<String, String> {
     let qty = parse_qty(qty)?;
-    let rate = st.lock().await.cop_per_usd;
-    let pr = price(http, rate, slug, tt_id, qty).await?; // sin lock durante la red
-    Ok(st.lock().await.submit(agent, pr, reason.to_string()))
+    let rate = st.with(|s| s.cop_per_usd).await?;
+    let pr = price(http, rate, slug, tt_id, qty).await?; // sin estado tomado durante la red
+    st.with(|s| s.submit(agent, pr, reason.to_string())).await
 }
 
-#[allow(dead_code)] // lo usa el endpoint MCP (próxima tarea)
-pub async fn status(st: &Mutex<AppState>, id: u64) -> Result<Value, String> {
-    st.lock()
-        .await
-        .status(id)
+pub async fn status(st: &Store, id: u64) -> Result<Value, String> {
+    st.with(|s| s.status(id))
+        .await?
         .ok_or_else(|| "No existe esa propuesta".into())
 }
 
-#[allow(dead_code)] // lo usa el endpoint MCP (próxima tarea)
-pub async fn rules(st: &Mutex<AppState>) -> Value {
-    st.lock().await.rules_json()
+pub async fn rules(st: &Store) -> Result<Value, String> {
+    st.with(|s| s.rules_json()).await
 }
 
 pub async fn search_events(http: &reqwest::Client, q: &str, city: &str) -> Result<Value, String> {
@@ -459,7 +489,6 @@ pub async fn availability(http: &reqwest::Client, slug: &str) -> Result<Value, S
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::belo::SimWallet;
 
     fn state() -> AppState {
         AppState::new(
@@ -469,7 +498,7 @@ mod tests {
                 max_tickets: 4,
                 paused: false,
             },
-            Box::new(SimWallet::new(15_000)),
+            SimWallet::new(15_000),
             4_000,
             "dest".into(),
         )

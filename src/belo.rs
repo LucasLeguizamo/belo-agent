@@ -1,6 +1,6 @@
 //! Billetera de belo detrás de un trait. Hoy solo existe la simulada.
 // ponytail: trait síncrono porque SimWallet no hace I/O; BeloWallet real (MCP) va a necesitar async (async_trait o enum).
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 /// Vida de una cotización (belo vence a los 15 min) y de una propuesta pendiente.
@@ -41,12 +41,14 @@ pub trait Wallet: Send {
     }
 }
 
+#[derive(Serialize, Deserialize)]
 pub struct SimWallet {
     usdc_cents: i64,
     next: u64,
     quotes: HashMap<String, SimQuote>,
 }
 
+#[derive(Serialize, Deserialize)]
 struct SimQuote {
     cents: i64,
     confirmed: bool,
