@@ -9,12 +9,15 @@ function render(s) {
   $("#werr").hidden = !s.wallet.error;
   $("#werr span").textContent = s.wallet.error || "";
   $("#connect").hidden = s.wallet.sim;
-  $("#spent").textContent = `Gastado ${usd(s.spent_cents)} de ${usd(s.rules.budget_cents)}`;
-  $("#used").style.width = Math.min(100, (100 * s.spent_cents) / Math.max(1, s.rules.budget_cents)) + "%";
+  $("#spent").textContent = `Gastado ${usd(s.spent_cents)} de ${usd(s.budget_cents)}`;
+  $("#used").style.width = Math.min(100, (100 * s.spent_cents) / Math.max(1, s.budget_cents)) + "%";
+  $("#fun").textContent = !s.rules.fun_pct ? "" : s.income_cents == null
+    ? "Todavía no pude leer tus cobros en belo: uso el presupuesto fijo."
+    : `${s.rules.fun_pct}% de ${usd(s.income_cents)} cobrados en 30 días = ${usd(s.budget_cents)} para salidas.`;
   const f = $("#rules");
   if (!f.contains(document.activeElement)) {
     f.budget.value = s.rules.budget_cents / 100; f.auto.value = s.rules.auto_approve_max_cents / 100;
-    f.max.value = s.rules.max_tickets; f.paused.checked = s.rules.paused;
+    f.max.value = s.rules.max_tickets; f.paused.checked = s.rules.paused; f.pct.value = s.rules.fun_pct || 0;
   }
   const label = { pending_human: "espera tu aprobación", quoting: "cotizando en belo", review: "a revisar en belo", awaiting_belo: "espera confirmación en belo", executed: "comprada", rejected: "rechazada", expired: "vencida" };
   const left = (p) => { const m = Math.max(0, Math.floor((p.expires_at * 1000 - Date.now()) / 60000)); return ` · vence en ${m} min`; };
@@ -73,7 +76,7 @@ $("#send").q.onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey) { e.prev
 document.querySelectorAll("[data-q]").forEach((b) => (b.onclick = () => ask(b.dataset.q)));
 $("#rules").onsubmit = async (e) => {
   e.preventDefault(); const f = e.target;
-  const r = await post("/api/rules", { budget_cents: Math.round(f.budget.value * 100), auto_approve_max_cents: Math.round(f.auto.value * 100), max_tickets: +f.max.value, paused: f.paused.checked });
+  const r = await post("/api/rules", { budget_cents: Math.round(f.budget.value * 100), auto_approve_max_cents: Math.round(f.auto.value * 100), max_tickets: +f.max.value, paused: f.paused.checked, fun_pct: +f.pct.value });
   if (r.ok) render(await r.json());
 };
 refresh().catch((e) => bubble("No se pudo abrir el panel: " + e.message, "a"));

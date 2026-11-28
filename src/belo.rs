@@ -16,6 +16,46 @@ pub fn now() -> u64 {
         .unwrap_or(0)
 }
 
+/// Segundos Unix → "YYYY-MM-DDTHH:MM:SSZ" (algoritmo civil de H. Hinnant, sin dependencias).
+pub fn iso_utc(secs: u64) -> String {
+    let (days, rem) = ((secs / 86_400) as i64, secs % 86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        rem / 60 % 60,
+        rem % 60
+    )
+}
+
+/// Ingreso de un movimiento del historial de belo (en centavos), o None si no es plata que entró.
+/// Cuenta depósitos y transferencias recibidas ya acreditadas. Una transferencia es recibida cuando
+/// su comprobante no debita nada de la cuenta; sin comprobante no se cuenta (mejor quedarse corto).
+pub fn incoming_cents(t: &Value) -> Option<i64> {
+    if t["status"] != "success" {
+        return None;
+    }
+    let received = match t["type"].as_str()? {
+        "deposit" => true,
+        "transfer" => {
+            let debits = &t["receipt"]["debits"];
+            !t["receipt"].is_null() && debits.as_array().is_none_or(|d| d.is_empty())
+        }
+        _ => false,
+    };
+    received
+        .then(|| dec_to_cents(t["amount"].as_str()?, false))
+        .flatten()
+}
+
 #[derive(Debug)]
 pub struct Quote {
     pub id: String,
@@ -199,6 +239,7 @@ pub struct BeloWallet<A> {
     address_type: String,
     // ponytail: caché por instancia (30 s) para no pedirle el saldo a belo cada vez que refresca el panel.
     balance_cache: std::sync::Mutex<Option<(i64, u64)>>,
+    income_cache: std::sync::Mutex<Option<(i64, u64)>>,
 }
 
 impl<A: BeloApi> BeloWallet<A> {
@@ -208,7 +249,37 @@ impl<A: BeloApi> BeloWallet<A> {
             currency: currency.into(),
             address_type: address_type.into(),
             balance_cache: Default::default(),
+            income_cache: Default::default(),
         }
+    }
+
+    /// Lo cobrado en los últimos 30 días en la moneda configurada (base del saldo de entretenimiento).
+    pub async fn income_30d(&self) -> Result<i64, WalletError> {
+        if let Some((b, t)) = *self.income_cache.lock().unwrap() {
+            if now() < t + 300 {
+                return Ok(b);
+            }
+        }
+        let from = iso_utc(now().saturating_sub(30 * 86_400));
+        let mut total = 0i64;
+        // ponytail: hasta 500 movimientos en 30 días; paginar sin tope si alguien los supera.
+        for page in 1..=5 {
+            let v = self
+                .api
+                .call(
+                    "belo_list_transactions",
+                    json!({"from": from, "currency": self.currency, "limit": 100, "page": page}),
+                )
+                .await?;
+            for t in v["data"].as_array().into_iter().flatten() {
+                total = total.saturating_add(incoming_cents(t).unwrap_or(0));
+            }
+            if v["pagination"]["nextPage"].is_null() {
+                break;
+            }
+        }
+        *self.income_cache.lock().unwrap() = Some((total, now()));
+        Ok(total)
     }
 
     pub async fn balance(&self) -> Result<i64, WalletError> {
@@ -319,6 +390,8 @@ impl<A: BeloApi> BeloWallet<A> {
     }
 }
 
+// ponytail: hay una sola billetera por proceso, el tamaño del enum no importa.
+#[allow(clippy::large_enum_variant)]
 /// La billetera que usa el servidor. La simulada vive dentro del estado (se persiste con él).
 pub enum AnyWallet {
     Sim,
@@ -341,6 +414,19 @@ impl AnyWallet {
             AnyWallet::Belo(w) => w.balance().await,
             #[cfg(test)]
             AnyWallet::Fake(w) => w.balance().await,
+        }
+    }
+
+    /// Ingresos de 30 días. En modo simulado no hay historial: `SIM_INCOME_USD` (1000 por defecto).
+    pub async fn income_30d(&self) -> Result<i64, WalletError> {
+        match self {
+            AnyWallet::Sim => Ok(std::env::var("SIM_INCOME_USD")
+                .ok()
+                .and_then(|v| dec_to_cents(&v, false))
+                .unwrap_or(100_000)),
+            AnyWallet::Belo(w) => w.income_30d().await,
+            #[cfg(test)]
+            AnyWallet::Fake(w) => w.income_30d().await,
         }
     }
 
@@ -563,6 +649,13 @@ impl BeloApi for FakeBelo {
                                    "avatar": "https://evil.example/x.png",
                                    "approvalUrl": format!("https://app.belo.app/approve/{id}")}}))
             }
+            "belo_list_transactions" => Ok(json!({"data": [
+                {"type": "deposit", "status": "success", "amount": "400.00"},
+                {"type": "transfer", "status": "success", "amount": "100.50", "receipt": {"debits": []}},
+                {"type": "transfer", "status": "success", "amount": "50.00",
+                 "receipt": {"debits": [{"currency": "USDC", "amount": "50.00"}]}},
+                {"type": "deposit", "status": "pending", "amount": "999.00"}],
+                "pagination": {"nextPage": null}})),
             "belo_get_transaction" => {
                 let id = a["transactionId"].as_str().unwrap();
                 let t = s
@@ -581,6 +674,25 @@ impl BeloApi for FakeBelo {
 mod tests {
     use super::*;
     use crate::engine::AppState;
+
+    #[test]
+    fn iso_dates_and_income() {
+        assert_eq!(iso_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(iso_utc(1_709_164_800), "2024-02-29T00:00:00Z"); // bisiesto
+        assert_eq!(iso_utc(1_795_865_405), "2026-11-28T11:30:05Z");
+        let no =
+            json!({"type": "transfer", "status": "success", "amount": "5.00", "receipt": null});
+        assert_eq!(incoming_cents(&no), None); // sin comprobante no se cuenta
+        let swap = json!({"type": "swap", "status": "success", "amount": "5.00"});
+        assert_eq!(incoming_cents(&swap), None);
+    }
+
+    #[tokio::test]
+    async fn income_counts_only_money_in() {
+        // 400 depósito + 100.50 transferencia recibida; la enviada y el pendiente no cuentan.
+        let w = BeloWallet::new(FakeBelo::with_usdc("10.00"), "USDC", "belotag");
+        assert_eq!(w.income_30d().await.unwrap(), 50_050);
+    }
 
     #[test]
     fn rounds_up() {

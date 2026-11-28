@@ -8,6 +8,20 @@ pub struct Rules {
     pub auto_approve_max_cents: i64,
     pub max_tickets: u32,
     pub paused: bool,
+    /// Saldo de entretenimiento: % de lo cobrado en los últimos 30 días. 0 = usar `budget_cents` fijo.
+    #[serde(default)]
+    pub fun_pct: u32,
+}
+
+/// Presupuesto efectivo. Con `fun_pct` > 0 sale de los ingresos reales (`income`), no de un número fijo.
+/// Sin ingresos conocidos (belo no respondió) cae al fijo: nunca inventa un presupuesto más alto.
+pub fn budget(r: &Rules, income: Option<i64>) -> i64 {
+    match income {
+        Some(i) if r.fun_pct > 0 => {
+            i.max(0).saturating_mul(r.fun_pct.min(100) as i64) / 100 // redondea hacia abajo
+        }
+        _ => r.budget_cents,
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -75,7 +89,27 @@ mod tests {
             auto_approve_max_cents: 3_000,
             max_tickets: 4,
             paused: false,
+            fun_pct: 0,
         }
+    }
+
+    #[test]
+    fn fun_budget_from_income() {
+        let fixed = rules();
+        assert_eq!(budget(&fixed, Some(500_000)), 10_000); // 0% = fijo
+        let fun = Rules {
+            fun_pct: 10,
+            ..rules()
+        };
+        assert_eq!(budget(&fun, Some(123_456)), 12_345); // hacia abajo
+        assert_eq!(budget(&fun, Some(0)), 0); // sin cobros, sin salidas
+        assert_eq!(budget(&fun, Some(-5)), 0);
+        assert_eq!(budget(&fun, None), 10_000); // belo no respondió: el fijo
+        let all = Rules {
+            fun_pct: 250,
+            ..rules()
+        };
+        assert_eq!(budget(&all, Some(1_000)), 1_000); // tope 100%
     }
 
     #[test]

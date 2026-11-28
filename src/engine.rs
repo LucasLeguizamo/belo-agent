@@ -105,6 +105,9 @@ pub struct AppState {
     #[serde(skip)]
     pub destination: String,
     pub spent_cents: i64,
+    /// Lo cobrado en 30 días según belo (última lectura). None = todavía no se pudo leer.
+    #[serde(default)]
+    pub income_cents: Option<i64>,
     pub proposals: Vec<Proposal>,
     pub log: Vec<LogEntry>,
     pub next_id: u64,
@@ -135,6 +138,7 @@ impl AppState {
             cop_per_usd,
             destination,
             spent_cents: 0,
+            income_cents: None,
             proposals: vec![],
             log: vec![],
             next_id: 0,
@@ -160,6 +164,7 @@ impl AppState {
                 auto_approve_max_cents: 3_000,
                 max_tickets: 4,
                 paused: false,
+                fun_pct: 0,
             },
             SimWallet::new(15_000),
             4_000,
@@ -211,10 +216,19 @@ impl AppState {
     }
 
     /// `balance` = saldo que informó la billetera (sin descontar lo reservado).
+    /// Presupuesto vigente: fijo, o el saldo de entretenimiento si la regla usa % de ingresos.
+    pub fn budget(&self) -> i64 {
+        policy::budget(&self.rules, self.income_cents)
+    }
+
     fn evaluate(&self, p: &Proposal, balance: i64) -> Decision {
         let (inflight, at_belo) = self.inflight(Some(p.id));
+        let rules = policy::Rules {
+            budget_cents: self.budget(),
+            ..self.rules.clone()
+        };
         policy::evaluate(
-            &self.rules,
+            &rules,
             self.spent_cents + inflight,
             balance - at_belo,
             p.total_cents,
@@ -328,7 +342,7 @@ impl AppState {
             p.starts_at.replace('T', " ").get(..16).unwrap_or(""),
             self.cop_per_usd, p.reason,
             p.quote_id.as_deref().unwrap_or("?"), p.id,
-            usd(self.rules.budget_cents - self.spent_cents),
+            usd(self.budget() - self.spent_cents),
         );
         self.close(i, Status::Executed, "compra", text);
     }
@@ -659,7 +673,10 @@ impl AppState {
 
     pub fn rules_json(&self) -> Value {
         json!({
-            "budget": usd(self.rules.budget_cents),
+            "budget": usd(self.budget()),
+            "fixed_budget": usd(self.rules.budget_cents),
+            "fun_pct": self.rules.fun_pct,
+            "income_30d": self.income_cents.map(usd),
             "spent": usd(self.spent_cents),
             "auto_approve_max": usd(self.rules.auto_approve_max_cents),
             "max_tickets": self.rules.max_tickets,
@@ -779,6 +796,17 @@ pub async fn refresh(c: &Ctx) {
     let _ = c.store.with(|s| s.sweep_with(now, &seen)).await;
 }
 
+/// Relee lo cobrado en 30 días (solo si la regla lo usa). Si belo no responde, queda la última lectura;
+/// sin ninguna lectura, `policy::budget` usa el presupuesto fijo.
+pub async fn refresh_income(c: &Ctx) {
+    if c.store.with(|s| s.rules.fun_pct).await.unwrap_or(0) == 0 {
+        return;
+    }
+    if let Ok(i) = c.wallet.income_30d().await {
+        let _ = c.store.with(|s| s.income_cents = Some(i)).await;
+    }
+}
+
 /// Cotiza en belo una propuesta que quedó en Quoting. Una sola vez por propuesta (clave exec).
 pub async fn quote_step(c: &Ctx, id: u64) -> Result<String, String> {
     if !c.store.claim_exec(&format!("quote:{id}")).await? {
@@ -806,6 +834,7 @@ pub async fn propose(
     check_slug(slug)?;
     let qty = parse_qty(qty)?;
     refresh(c).await;
+    refresh_income(c).await;
     let rate = c.store.with(|s| s.cop_per_usd).await?;
     let pr = price(http(), rate, slug, tt_id, qty).await?;
     let bal = c
@@ -826,6 +855,7 @@ pub async fn propose(
 /// Aprobación del panel: relee precio y tasa, re-evalúa las reglas y recién ahí cotiza en belo.
 pub async fn approve(c: &Ctx, id: u64) -> Result<String, String> {
     refresh(c).await;
+    refresh_income(c).await;
     let (slug, tt, qty) = c.store.with(|s| s.pending_item(id)).await??;
     let rate = c.store.with(|s| s.cop_per_usd).await?;
     let fresh = price(http(), rate, &slug, &tt, qty).await.map_err(|e| {
@@ -880,6 +910,7 @@ mod tests {
     fn state() -> AppState {
         AppState::new(
             policy::Rules {
+                fun_pct: 0,
                 budget_cents: 10_000,
                 auto_approve_max_cents: 3_000,
                 max_tickets: 4,
