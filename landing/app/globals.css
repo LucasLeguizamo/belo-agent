@@ -128,3 +128,197 @@
     @apply font-sans;
   }
 }
+/* ---------- belo-agent: superficies del navegador ---------- */
+html {
+  color-scheme: dark;
+  scrollbar-color: oklch(0.4 0 0) transparent;
+}
+::selection {
+  background: oklch(0.77 0.15 163 / 0.35);
+  color: white;
+}
+:focus-visible {
+  outline: 2px solid oklch(0.77 0.15 163);
+  outline-offset: 3px;
+}
+a {
+  text-underline-offset: 3px;
+}
+
+/* ---------- Fondo: luz verde que respira despacio, solo transform ---------- */
+.aurora {
+  background: radial-gradient(ellipse 60% 70% at 30% 0%, rgba(16, 185, 129, 0.2), transparent 70%),
+    radial-gradient(ellipse 40% 50% at 80% 10%, rgba(52, 211, 153, 0.08), transparent 70%);
+  animation: aurora 18s ease-in-out infinite alternate;
+  transform-origin: 30% 0%;
+}
+@keyframes aurora {
+  to {
+    transform: scale(1.12) translateX(3%);
+  }
+}
+
+/* ---------- Titular: cada línea entra con una máscara de abajo hacia arriba ---------- */
+.hero-line {
+  animation: line-in 700ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+@keyframes line-in {
+  from {
+    clip-path: inset(0 0 100% 0);
+    transform: translateY(0.35em);
+  }
+  to {
+    clip-path: inset(0 0 -10% 0);
+    transform: none;
+  }
+}
+
+/* ---------- Demo ---------- */
+/* Con JS, la conversación espera a que el guion arranque (sin JS se ve completa). */
+html.js .demo-shell[data-armed="false"] > :nth-child(2) {
+  opacity: 0;
+}
+/* En pantallas chicas el JSON y los mensajes se ajustan al ancho en vez de cortarse. */
+.demo-shell pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.demo-shell [class*="max-w-"] {
+  min-width: 0;
+}
+.live-dot::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: inherit;
+  animation: live 2.4s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+@keyframes live {
+  from {
+    transform: scale(1);
+    opacity: 0.6;
+  }
+  to {
+    transform: scale(3);
+    opacity: 0;
+  }
+}
+/* Cuando las reglas frenan la compra, una luz recorre el borde una vez: acá decidís vos. */
+.rule-gate {
+  position: relative;
+  isolation: isolate;
+}
+.rule-gate::before {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  z-index: -1;
+  border-radius: inherit;
+  padding: 1px;
+  background: linear-gradient(110deg, transparent 30%, oklch(0.82 0.16 163) 50%, transparent 70%) 200% 0 / 250% 100%;
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  animation: gate 1.4s cubic-bezier(0.16, 1, 0.3, 1) 0.2s both;
+}
+.rule-gate[data-decided="true"]::before {
+  opacity: 0;
+  transition: opacity 200ms;
+}
+@keyframes gate {
+  from {
+    background-position: 200% 0;
+  }
+  to {
+    background-position: -50% 0;
+  }
+}
+
+/* ---------- Cómo funciona: la línea avanza con el scroll ---------- */
+.flow-track {
+  display: none;
+}
+@media (min-width: 768px) {
+  .flow-track {
+    display: block;
+    position: absolute;
+    top: 14px;
+    left: 14px;
+    right: 14px;
+    height: 1px;
+    background: oklch(1 0 0 / 0.1);
+  }
+  .flow-fill {
+    display: block;
+    height: 100%;
+    background: oklch(0.77 0.15 163);
+    transform-origin: left;
+  }
+  @supports (animation-timeline: view()) {
+    .flow-fill {
+      animation: fill linear both;
+      animation-timeline: view();
+      animation-range: entry 20% cover 55%;
+    }
+  }
+}
+@keyframes fill {
+  from {
+    transform: scaleX(0);
+  }
+  to {
+    transform: scaleX(1);
+  }
+}
+
+/* ---------- Asesoría: la plata se reparte y la ficha se imprime al entrar en vista ---------- */
+@supports (animation-timeline: view()) {
+  .split-seg {
+    animation: grow linear both;
+    animation-timeline: view();
+    animation-range: entry calc(30% + var(--i) * 8%) entry calc(70% + var(--i) * 8%);
+  }
+  .profile-print {
+    animation: print linear both;
+    animation-timeline: view();
+    animation-range: entry 10% cover 40%;
+  }
+}
+@keyframes grow {
+  from {
+    transform: scaleX(0);
+    opacity: 0.3;
+  }
+}
+@keyframes print {
+  from {
+    clip-path: inset(0 0 100% 0);
+  }
+  to {
+    clip-path: inset(0 0 0 0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .split-seg,
+  .profile-print,
+  .aurora,
+  .live-dot::after,
+  .flow-fill {
+    animation: none;
+  }
+  .hero-line {
+    animation-name: fade-in;
+    animation-duration: 300ms;
+  }
+  .rule-gate::before {
+    animation: none;
+    background: oklch(0.77 0.15 163 / 0.5);
+  }
+}
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+}
