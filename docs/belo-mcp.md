@@ -1,5 +1,7 @@
 # belo MCP (guía oficial hackathon 27/11, resumida)
 
+> Para agentes con terminal conviene el CLI `belo` (`src/bin/belo.rs`) y su skill (`.claude/skills/belo/SKILL.md`): mismos tools, sin schemas en contexto y con `tx --wait`.
+
 - URL: `https://b2b.belo.app/mcp` · HTTP · OAuth con registro dinámico (sin client ID/secreto).
 - Claude Code: `claude mcp add --transport http belo https://b2b.belo.app/mcp` → `/mcp` → belo → autenticar. Si falla con "Dynamic Client Registration rejected (HTTP 403)", ver abajo.
 - Login con Google (si el mail de belo es Gmail) o código por correo. El mail tiene que estar dado de alta por belo.

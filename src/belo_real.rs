@@ -353,7 +353,7 @@ impl HttpMcp {
 }
 
 /// Respuesta JSON directa o un stream SSE: se queda con el mensaje que trae `id`.
-fn parse_body(text: &str, sse: bool) -> Value {
+pub fn parse_body(text: &str, sse: bool) -> Value {
     if !sse {
         return serde_json::from_str(text).unwrap_or(Value::Null);
     }
