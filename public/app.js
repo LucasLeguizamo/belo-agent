@@ -4,8 +4,11 @@ const cop = (n) => n.toLocaleString("es-CO") + " COP";
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 
 function render(s) {
-  $("#bal").textContent = usd(s.wallet.usdc_cents);
-  $("#rate").textContent = "tasa simulada " + s.wallet.cop_per_usd + " COP/USD";
+  $("#bal").textContent = s.wallet.usdc_cents == null ? "—" : usd(s.wallet.usdc_cents);
+  $("#rate").textContent = (s.wallet.sim ? "belo simulado · " : "belo real · ") + "tasa " + s.wallet.cop_per_usd + " COP/USD";
+  $("#werr").hidden = !s.wallet.error;
+  $("#werr span").textContent = s.wallet.error || "";
+  $("#connect").hidden = s.wallet.sim;
   $("#spent").textContent = `Gastado ${usd(s.spent_cents)} de ${usd(s.rules.budget_cents)}`;
   $("#used").style.width = Math.min(100, (100 * s.spent_cents) / Math.max(1, s.rules.budget_cents)) + "%";
   const f = $("#rules");
@@ -13,15 +16,16 @@ function render(s) {
     f.budget.value = s.rules.budget_cents / 100; f.auto.value = s.rules.auto_approve_max_cents / 100;
     f.max.value = s.rules.max_tickets; f.paused.checked = s.rules.paused;
   }
-  const label = { pending_human: "espera tu aprobación", awaiting_belo: "espera confirmación en belo", executed: "comprada", rejected: "rechazada", expired: "vencida" };
+  const label = { pending_human: "espera tu aprobación", quoting: "cotizando en belo", review: "a revisar en belo", awaiting_belo: "espera confirmación en belo", executed: "comprada", rejected: "rechazada", expired: "vencida" };
   const left = (p) => { const m = Math.max(0, Math.floor((p.expires_at * 1000 - Date.now()) / 60000)); return ` · vence en ${m} min`; };
   $("#pending").innerHTML = s.proposals.length ? [...s.proposals].reverse().map((p) => `
-    <div class="card ${p.status}"><span class="tag ${p.status}">${label[p.status]}</span> <span class="mut">${esc(p.agent)}${p.status === "pending_human" || p.status === "awaiting_belo" ? left(p) : ""}</span><br>
+    <div class="card ${p.status}"><span class="tag ${p.status}">${label[p.status]}</span> <span class="mut">${esc(p.agent)}${p.status === "pending_human" || p.status === "awaiting_belo" ? left(p) : ""}${p.note && (p.status === "review" || p.status === "rejected") ? `<br><span class="${p.status}">${esc(p.note)}</span>` : ""}</span><br>
       <b>${p.quantity} × ${esc(p.ticket_type)}</b> · ${esc(p.event_name)}<br>
       <span class="mut">${cop(p.total_cop)} = ${usd(p.total_cents)}</span><br>
       <span class="mut">Por qué: ${esc(p.reason)}</span>
       ${p.why_approval && p.status === "pending_human" ? `<br><span class="pendiente">${esc(p.why_approval)}</span>` : ""}
       ${p.status === "pending_human" ? `<div class="row"><button data-id="${p.id}" data-act="approve">Aprobar</button><button class="ghost" data-id="${p.id}" data-act="reject">Rechazar</button></div>` : ""}
+      ${p.status === "review" ? `<div class="row"><button class="ghost" data-id="${p.id}" data-act="close_review">Revisé en belo: no hubo movimiento</button></div>` : ""}
       ${p.status === "awaiting_belo" && p.approval_url ? `<div class="row"><a href="${esc(p.approval_url)}" target="_blank" rel="noopener">Confirmar en belo</a></div>` : ""}
       ${p.status === "awaiting_belo" && s.wallet.sim ? `<div class="row"><button data-id="${p.id}" data-act="confirm">Confirmar en belo (simulado)</button></div>` : ""}
     </div>`).join("") : '<div class="mut">Ninguna todavía.</div>';
@@ -63,7 +67,7 @@ async function ask(q) {
   } finally { btn.disabled = false; refresh().catch(() => {}); }
 }
 
-$("#pending").onclick = (e) => { const b = e.target.closest("button[data-act]"); if (b) decide(+b.dataset.id, b.dataset.act); };
+$("#pending").onclick = (e) => { const b = e.target.closest("button[data-act]"); if (!b) return; if (b.dataset.act === "close_review" && !confirm("¿Revisaste en la app de belo que esta operación NO se cobró? Si se cobró, no la cierres.")) return; decide(+b.dataset.id, b.dataset.act); };
 $("#send").onsubmit = (e) => { e.preventDefault(); const t = e.target.q; ask(t.value); t.value = ""; };
 $("#send").q.onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); $("#send").requestSubmit(); } };
 document.querySelectorAll("[data-q]").forEach((b) => (b.onclick = () => ask(b.dataset.q)));

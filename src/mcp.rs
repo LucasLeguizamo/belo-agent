@@ -93,7 +93,7 @@ fn tools() -> Value {
             "reason": {"type": "string", "description": "Por qué esta compra, en una frase simple para el usuario"}},
             "required": ["slug", "ticket_type_id", "qty", "reason"], "additionalProperties": false}},
         {"name": "estado_compra",
-         "description": "Estado de una propuesta: pending_human, awaiting_belo, executed, rejected o expired, con la nota final. / Status of a proposal.",
+         "description": "Estado de una propuesta: pending_human, quoting, awaiting_belo, executed, rejected, expired o review (no se sabe si belo cobró: la persona revisa), con la nota final. / Status of a proposal.",
          "inputSchema": {"type": "object", "properties": {
             "id": {"type": "integer", "description": "Número de propuesta que devolvió proponer_compra"}},
             "required": ["id"], "additionalProperties": false}}
@@ -127,7 +127,7 @@ async fn call_tool(c: &Ctx, agent: &str, name: &str, a: &Value) -> Result<String
         }
     };
     match name {
-        "ver_reglas" => Ok(engine::rules(&c.store).await?.to_string()),
+        "ver_reglas" => Ok(engine::rules(c).await?.to_string()),
         "buscar_eventos" => Ok(engine::search_events(http(), &s("q"), &s("city"))
             .await?
             .to_string()),
@@ -138,13 +138,12 @@ async fn call_tool(c: &Ctx, agent: &str, name: &str, a: &Value) -> Result<String
                 return Err("Faltan ticket_type_id o reason".into());
             }
             let reason: String = reason.chars().take(300).collect();
-            let r =
-                engine::propose(&c.store, http(), agent, &slug()?, &tt, &a["qty"], &reason).await?;
+            let r = engine::propose(c, agent, &slug()?, &tt, &a["qty"], &reason).await?;
             Ok(json!({ "resultado": r }).to_string())
         }
         "estado_compra" => {
             let id = a["id"].as_u64().ok_or("id tiene que ser un entero")?;
-            Ok(engine::status(&c.store, id).await?.to_string())
+            Ok(engine::status(c, id, agent).await?.to_string())
         }
         _ => Err(format!("Herramienta desconocida: {name}")),
     }

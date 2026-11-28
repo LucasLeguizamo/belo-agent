@@ -1,8 +1,7 @@
 //! Loop de tool use contra la Messages API de Claude (HTTP directo: no hay SDK oficial de Rust).
-use crate::belo::Wallet;
 use crate::engine::{self, Status, PANEL_AGENT};
 use crate::policy::usd;
-use crate::store::Store;
+use crate::Ctx;
 use serde_json::{json, Value};
 
 const MODEL: &str = "claude-opus-5-5";
@@ -42,23 +41,19 @@ fn tools() -> Value {
 
 /// Una sesión de chat = un `sid` que manda el panel; así dos chats a la vez no se mezclan.
 /// No se retiene el estado durante las llamadas a Claude ni a FreeTicket: el panel sigue respondiendo.
-pub async fn chat(
-    st: &Store,
-    http: &reqwest::Client,
-    sid: &str,
-    msg: String,
-) -> Result<String, String> {
+pub async fn chat(c: &Ctx, sid: &str, msg: String) -> Result<String, String> {
+    let (st, http) = (&*c.store, crate::http());
     let key =
         std::env::var("ANTHROPIC_API_KEY").map_err(|_| "Falta ANTHROPIC_API_KEY".to_string())?;
     let mut history = st.hist(sid).await?;
     history.push(json!({"role": "user", "content": msg}));
-    let out = run(st, http, &key, &mut history).await;
+    let out = run(c, http, &key, &mut history).await;
     st.put_hist(sid, &history).await?;
     out
 }
 
 async fn run(
-    st: &Store,
+    c: &Ctx,
     http: &reqwest::Client,
     key: &str,
     history: &mut Vec<Value>,
@@ -96,7 +91,7 @@ async fn run(
                     .filter(|b| b["type"] == "tool_use")
                 {
                     let out =
-                        run_tool(st, http, b["name"].as_str().unwrap_or(""), &b["input"]).await;
+                        run_tool(c, http, b["name"].as_str().unwrap_or(""), &b["input"]).await;
                     let (text, is_error) = match out {
                         Ok(t) => (t, false),
                         Err(e) => (e, true),
@@ -122,7 +117,7 @@ async fn run(
 }
 
 async fn run_tool(
-    st: &Store,
+    c: &Ctx,
     http: &reqwest::Client,
     name: &str,
     input: &Value,
@@ -134,12 +129,19 @@ async fn run_tool(
             .to_string()),
         "get_availability" => Ok(engine::availability(http, &s("slug")).await?.to_string()),
         "get_wallet" => {
-            st.with(|st| {
-                st.sweep();
-                let n = |x: Status| st.proposals.iter().filter(|p| p.status == x).count();
-                json!({
-                    "saldo_belo": usd(st.wallet.balance()),
-                    "tasa_simulada_cop_por_usd": st.cop_per_usd,
+            engine::refresh(c).await;
+            let bal = c.wallet.balance(&c.store).await;
+            let saldo = match &bal {
+                Ok(b) => usd(*b),
+                Err(e) => format!("no disponible: {e}"),
+            };
+            c.store
+                .with(|st| {
+                    st.sweep();
+                    let n = |x: Status| st.proposals.iter().filter(|p| p.status == x).count();
+                    json!({
+                    "saldo_belo": saldo,
+                    "tasa_cop_por_usd": st.cop_per_usd,
                     "presupuesto": usd(st.rules.budget_cents),
                     "gastado": usd(st.spent_cents),
                     "queda": usd(st.rules.budget_cents - st.spent_cents),
@@ -147,16 +149,16 @@ async fn run_tool(
                     "max_entradas_por_compra": st.rules.max_tickets,
                     "pausado": st.rules.paused,
                     "pendientes_de_aprobacion": n(Status::PendingHuman),
-                    "esperando_confirmacion_en_belo": n(Status::AwaitingBelo),
+                    "esperando_confirmacion_en_belo": n(Status::AwaitingBelo) + n(Status::Quoting),
+                    "a_revisar": n(Status::Review),
                 })
                 .to_string()
-            })
-            .await
+                })
+                .await
         }
         "propose_purchase" => {
             engine::propose(
-                st,
-                http,
+                c,
                 PANEL_AGENT,
                 &s("slug"),
                 &s("ticket_type_id"),
