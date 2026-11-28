@@ -7,7 +7,16 @@ description: Arma el presupuesto de un freelancer con sus cobros reales en belo.
 
 Un freelancer cobra irregular. El presupuesto sale de **lo que entró de verdad** a su cuenta de belo, no de un sueldo que no tiene. Esta skill **solo lee** (`account:read`, `transactions:read`). Si el plan necesita mover plata (convertir, ahorrar en otra moneda), se cotiza con la skill `belo` y la persona aprueba cada operación en belo.
 
-## 1. Leer los cobros
+## 0. Conectado por MCP (Grok, Instinct): las cuentas las hace el servidor
+
+Si tenés las herramientas de belo-agent, **no hagas las cuentas a mano** (los floats y el redondeo fallan, y no hay que inventar tasas). Preguntá solo lo que falta (gastos fijos y % de impuestos de su régimen) y llamá:
+
+1. `ver_cobros {meses: 3}`: cobros por bloque de 30 días, promedio y `regularidad` (estable, irregular, sin_historial).
+2. `calcular_presupuesto {fijos: "600.00", impuestos_pct: 20}` (opcionales `emergencia_pct`, `ahorro_pct`, `entretenimiento_pct`; por defecto 15, 10 y 5): devuelve la base prudente, el reparto en montos string redondeados para abajo, lo que sobra y una `alerta` con el `faltante` si los fijos más los impuestos no entran.
+
+Tu trabajo es explicar el resultado en simple. No cambies los montos, no recalcules y no sumes monedas distintas. `calcular_presupuesto` solo sugiere: el % de entretenimiento (`entretenimiento_pct_sugerido`) lo guarda la persona en el panel (paso 4). Los pasos 1 a 3 siguientes son el camino de Claude Code con el CLI.
+
+## 1. Leer los cobros (CLI, Claude Code)
 
 Con el CLI (`belo`, ver la skill `belo`) o los tools del MCP de belo:
 

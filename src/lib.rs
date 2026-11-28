@@ -408,7 +408,7 @@ async fn llms_txt() -> impl IntoResponse {
 perfila, arma presupuesto y plan de ahorro con sus cobros reales, y compra entradas de FreeTicket dentro de reglas que fija la persona. \
 El agente solo lee y propone; mover plata lo aprueba la persona en belo.\n\n\
 ## Conectarse\n\n- MCP (Streamable HTTP, JSON): POST /mcp con `Authorization: Bearer <token de agente>`. \
-Herramientas: ver_finanzas, ver_guia, ver_reglas, buscar_eventos, ver_disponibilidad, proponer_compra, estado_compra.\n\n\
+Herramientas: ver_finanzas, ver_cobros, calcular_presupuesto, simular_meta, ver_guia, ver_reglas, buscar_eventos, ver_disponibilidad, proponer_compra, estado_compra.\n\n\
 ## Guías\n\n{guias}"
         ),
     )
@@ -690,6 +690,9 @@ mod tests {
                 "ver_disponibilidad",
                 "proponer_compra",
                 "ver_finanzas",
+                "ver_cobros",
+                "calcular_presupuesto",
+                "simular_meta",
                 "ver_guia",
                 "estado_compra"
             ]
@@ -763,6 +766,30 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("cobrado_30d"));
+        // Cuentas del servidor (simulado): válidas andan, inválidas dan isError.
+        for (name, args, err) in [
+            ("ver_cobros", json!({"meses": 2}), false),
+            ("ver_cobros", json!({"meses": 9}), true),
+            (
+                "calcular_presupuesto",
+                json!({"fijos": "100.00", "impuestos_pct": 20}),
+                false,
+            ),
+            (
+                "calcular_presupuesto",
+                json!({"fijos": 100, "impuestos_pct": 20}),
+                true,
+            ),
+            (
+                "simular_meta",
+                json!({"monto_meta": "500.00", "meses": 10}),
+                false,
+            ),
+            ("simular_meta", json!({"monto_meta": "500.00"}), true),
+        ] {
+            let (_, _, v) = send(&c, "POST", "/mcp", Some("tok1"), call(name, args)).await;
+            assert_eq!(v["result"]["isError"], err, "{name}");
+        }
         let (_, _, v) = send(
             &c,
             "POST",

@@ -36,6 +36,25 @@ pub fn iso_utc(secs: u64) -> String {
     )
 }
 
+/// "YYYY-MM-DDTHH:MM:SS[.fff][Z]" → segundos Unix (inversa de `iso_utc`).
+// ponytail: ignora el huso (asume UTC); a escala de bloques de 30 días un desfase de horas no cambia nada.
+pub fn parse_iso(s: &str) -> Option<u64> {
+    let n = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
+    let (y, m, d) = (n(0..4)?, n(5..7)?, n(8..10)?);
+    let (h, mi, se) = (
+        n(11..13).unwrap_or(0),
+        n(14..16).unwrap_or(0),
+        n(17..19).unwrap_or(0),
+    );
+    let y = y - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    u64::try_from(days * 86_400 + h * 3600 + mi * 60 + se).ok()
+}
+
 /// Ingreso de un movimiento del historial de belo (en centavos), o None si no es plata que entró.
 /// Cuenta depósitos y transferencias recibidas ya acreditadas. Una transferencia es recibida cuando
 /// su comprobante no debita nada de la cuenta; sin comprobante no se cuenta (mejor quedarse corto).
@@ -267,10 +286,22 @@ impl<A: BeloApi> BeloWallet<A> {
 
     /// Cobros de los últimos `days` días en la moneda configurada, en centavos.
     pub async fn income_since(&self, days: u64) -> Result<i64, WalletError> {
-        let from = iso_utc(now().saturating_sub(days * 86_400));
-        let mut total = 0i64;
         // ponytail: hasta 500 movimientos en 30 días; paginar sin tope si alguien los supera.
-        for page in 1..=5 {
+        let (ins, _) = self.incoming(now(), days, 5).await?;
+        Ok(ins.iter().fold(0i64, |t, (_, c)| t.saturating_add(*c)))
+    }
+
+    /// Cobros (fecha Unix si belo la informó, centavos) desde hace `days` días, paginando hasta `pages`.
+    /// El bool dice si quedaron páginas sin leer.
+    async fn incoming(
+        &self,
+        at: u64,
+        days: u64,
+        pages: u64,
+    ) -> Result<(Vec<(Option<u64>, i64)>, bool), WalletError> {
+        let from = iso_utc(at.saturating_sub(days * 86_400));
+        let mut out = vec![];
+        for page in 1..=pages {
             let v = self
                 .api
                 .call(
@@ -279,13 +310,60 @@ impl<A: BeloApi> BeloWallet<A> {
                 )
                 .await?;
             for t in v["data"].as_array().into_iter().flatten() {
-                total = total.saturating_add(incoming_cents(t).unwrap_or(0));
+                if let Some(c) = incoming_cents(t) {
+                    // ponytail: el nombre del campo de fecha no está documentado: se prueban los usuales.
+                    let ts = ["createdAt", "created_at", "date"]
+                        .iter()
+                        .find_map(|k| parse_iso(t[k].as_str()?));
+                    out.push((ts, c));
+                }
             }
             if v["pagination"]["nextPage"].is_null() {
-                break;
+                return Ok((out, false));
             }
         }
-        Ok(total)
+        Ok((out, true))
+    }
+
+    /// Cobros por bloque de 30 días hacia atrás, del más viejo al más nuevo: UNA pasada paginada.
+    pub async fn income_blocks(&self, months: u64) -> Result<Vec<i64>, WalletError> {
+        // ponytail: 20 páginas = 2000 movimientos; si hay más se avisa en vez de devolver cobros de menos.
+        let at = now();
+        let (ins, more) = self.incoming(at, months * 30, 20).await?;
+        if more {
+            return Err(WalletError::Ambiguous(
+                "hay más de 2000 movimientos: pedí menos meses".into(),
+            ));
+        }
+        let mut blocks = vec![0i64; months as usize];
+        for (ts, c) in ins {
+            let ts = ts.ok_or_else(|| {
+                WalletError::Ambiguous("belo no informó la fecha de un movimiento".into())
+            })?;
+            let i = (at.saturating_sub(ts) / (30 * 86_400)) as usize;
+            if let Some(b) = blocks.get_mut(i) {
+                *b = b.saturating_add(c);
+            }
+        }
+        blocks.reverse();
+        Ok(blocks)
+    }
+
+    /// Tasa anual de rendimiento (en %, tal como la informa belo) de la moneda configurada, si hay.
+    pub async fn yield_rate(&self) -> Result<Option<String>, WalletError> {
+        let v = self.api.call("belo_get_balances", json!({})).await?;
+        let r = &v["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|c| c["currencyCode"] == self.currency.as_str())
+            .map(|c| c["yield"]["rate"].clone())
+            .unwrap_or(Value::Null);
+        Ok(match r {
+            Value::String(s) => Some(s.clone()),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        })
     }
 
     /// Foto de solo lectura para perfilar a la persona: saldos con rendimiento, alcancías y cobros
@@ -461,6 +539,35 @@ impl AnyWallet {
             AnyWallet::Belo(w) => w.income_30d().await,
             #[cfg(test)]
             AnyWallet::Fake(w) => w.income_30d().await,
+        }
+    }
+
+    pub fn currency(&self) -> &str {
+        match self {
+            AnyWallet::Sim => "USDC",
+            AnyWallet::Belo(w) => &w.currency,
+            #[cfg(test)]
+            AnyWallet::Fake(w) => &w.currency,
+        }
+    }
+
+    /// Cobros por bloque de 30 días, del más viejo al más nuevo. Simulado: `SIM_INCOME_USD` en cada bloque.
+    pub async fn income_blocks(&self, months: u64) -> Result<Vec<i64>, WalletError> {
+        match self {
+            AnyWallet::Sim => Ok(vec![self.income_30d().await?; months as usize]),
+            AnyWallet::Belo(w) => w.income_blocks(months).await,
+            #[cfg(test)]
+            AnyWallet::Fake(w) => w.income_blocks(months).await,
+        }
+    }
+
+    /// Tasa anual (%) de rendimiento que informa belo. Simulado: no informa.
+    pub async fn yield_rate(&self) -> Result<Option<String>, WalletError> {
+        match self {
+            AnyWallet::Sim => Ok(None),
+            AnyWallet::Belo(w) => w.yield_rate().await,
+            #[cfg(test)]
+            AnyWallet::Fake(w) => w.yield_rate().await,
         }
     }
 
@@ -649,6 +756,8 @@ pub struct FakeState {
     /// El preview devuelve otro monto (belo re-cotizó).
     pub skew_amount: Option<String>,
     pub calls: Vec<String>,
+    /// Tasa anual (%) de USDC que informa el falso; None = sin rendimiento.
+    pub rate: Option<String>,
 }
 
 #[cfg(test)]
@@ -677,7 +786,8 @@ impl BeloApi for FakeBelo {
         match tool {
             "belo_get_balances" => Ok(json!({"data": [
                 {"currencyCode": "USDT", "available": "9.000000"},
-                {"currencyCode": "USDC", "available": s.usdc}]})),
+                {"currencyCode": "USDC", "available": s.usdc,
+                 "yield": s.rate.as_ref().map(|r| json!({"rate": r}))}]})),
             "belo_preview_transfer" => {
                 let id = format!("00000000-0000-4000-8000-{:012}", s.txs.len() + 1);
                 let amount = s
@@ -701,9 +811,10 @@ impl BeloApi for FakeBelo {
                                    "approvalUrl": format!("https://app.belo.app/approve/{id}")}}))
             }
             "belo_list_transactions" => Ok(json!({"data": [
-                {"type": "deposit", "status": "success", "amount": "400.00"},
-                {"type": "transfer", "status": "success", "amount": "100.50", "receipt": {"debits": []}},
-                {"type": "transfer", "status": "success", "amount": "50.00",
+                {"type": "deposit", "status": "success", "amount": "400.00", "createdAt": iso_utc(now() - 86_400)},
+                {"type": "transfer", "status": "success", "amount": "100.50", "receipt": {"debits": []},
+                 "createdAt": iso_utc(now() - 35 * 86_400)},
+                {"type": "transfer", "status": "success", "amount": "50.00", "createdAt": iso_utc(now() - 86_400),
                  "receipt": {"debits": [{"currency": "USDC", "amount": "50.00"}]}},
                 {"type": "deposit", "status": "pending", "amount": "999.00"}],
                 "pagination": {"nextPage": null}})),
@@ -731,6 +842,11 @@ mod tests {
         assert_eq!(iso_utc(0), "1970-01-01T00:00:00Z");
         assert_eq!(iso_utc(1_709_164_800), "2024-02-29T00:00:00Z"); // bisiesto
         assert_eq!(iso_utc(1_795_865_405), "2026-11-28T11:30:05Z");
+        for t in [0, 1_709_164_800, 1_795_865_405] {
+            assert_eq!(parse_iso(&iso_utc(t)), Some(t));
+        }
+        assert_eq!(parse_iso("2026-11-28T11:30:05.123Z"), Some(1_795_865_405));
+        assert_eq!(parse_iso("ayer"), None);
         let no =
             json!({"type": "transfer", "status": "success", "amount": "5.00", "receipt": null});
         assert_eq!(incoming_cents(&no), None); // sin comprobante no se cuenta

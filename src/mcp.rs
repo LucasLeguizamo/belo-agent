@@ -15,10 +15,12 @@ const VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const INSTRUCTIONS: &str = "Este servidor aplica las reglas de gasto del usuario. Solo podés PROPONER compras de entradas y consultar; \
 las aprueba una persona (o las reglas, si son chicas) y el monto lo vuelve a leer el servidor del vendedor: nunca confíes en un precio tuyo. \
 Para finanzas: ver_guia {tema: perfil-cliente}, ver_finanzas, y después presupuesto-freelance y plan-ahorro-belo (ver_guia). \
+Las cuentas las hace el servidor, no las rehagas: ver_cobros (cobros por mes y regularidad), calcular_presupuesto (reparto) y simular_meta (aporte o meses para una meta); solo lectura y estimadas. \
 Para salidas: ver_reglas, buscar_eventos, ver_disponibilidad, proponer_compra, estado_compra. \
 / This server enforces the user's spending rules. You can only PROPOSE ticket purchases and query; \
 a human approves, and the amount is re-read from the merchant, so never rely on a price of your own. \
-Suggested flow: ver_reglas, buscar_eventos, ver_disponibilidad, proponer_compra, estado_compra.";
+Suggested flow: ver_reglas, buscar_eventos, ver_disponibilidad, proponer_compra, estado_compra. \
+Finance maths (ver_cobros, calcular_presupuesto, simular_meta) is done by the server, read-only and estimated: do not redo it.";
 
 /// Las skills, servidas a agentes que no leen archivos (Grok, Instinct): una sola fuente, `.claude/skills`.
 pub const GUIAS: [(&str, &str); 4] = [
@@ -120,6 +122,28 @@ fn tools() -> Value {
         {"name": "ver_finanzas",
          "description": "Solo lectura. Foto de la cuenta de belo del usuario: saldos por moneda con rendimiento anual y lo ganado, alcancías, y lo cobrado en 30 y 90 días. Base para perfilar y armar presupuesto o plan de ahorro. No mueve plata. / Read-only snapshot of the user's belo account.",
          "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}},
+        {"name": "ver_cobros",
+         "description": "Solo lectura. Lo cobrado por bloques de 30 días hacia atrás (hasta 6), en la moneda de cobros, con promedio y regularidad (estable, irregular o sin_historial). Las cuentas las hace el servidor en centavos: no las rehagas. No mueve plata. / Read-only income per 30-day block, with average and regularity.",
+         "inputSchema": {"type": "object", "properties": {
+            "meses": {"type": "integer", "minimum": 1, "maximum": 6, "description": "Cantidad de bloques de 30 días, default 3 / number of 30-day blocks"}},
+            "additionalProperties": false}},
+        {"name": "calcular_presupuesto",
+         "description": "Solo lectura. Reparte lo cobrado: base prudente = el menor entre lo cobrado en 30 días y el promedio de 3 meses. Devuelve impuestos, fijos, emergencia, ahorro y entretenimiento como strings decimales redondeados para abajo, lo que sobra, y una alerta si los fijos más los impuestos no entran (entretenimiento sugerido 0). Solo sugiere: el % de entretenimiento lo guarda la persona en el panel. / Read-only budget split computed by the server; it never changes rules.",
+         "inputSchema": {"type": "object", "properties": {
+            "fijos": {"type": "string", "description": "Gastos fijos mensuales, string decimal, ej. \"600.00\" / monthly fixed costs"},
+            "impuestos_pct": {"type": "integer", "minimum": 0, "maximum": 60, "description": "% de la base para impuestos / tax %"},
+            "emergencia_pct": {"type": "integer", "minimum": 0, "maximum": 100, "description": "Default 15"},
+            "ahorro_pct": {"type": "integer", "minimum": 0, "maximum": 100, "description": "Default 10"},
+            "entretenimiento_pct": {"type": "integer", "minimum": 0, "maximum": 100, "description": "Default 5"}},
+            "required": ["fijos", "impuestos_pct"], "additionalProperties": false}},
+        {"name": "simular_meta",
+         "description": "Solo lectura, todo estimado. Para una meta de ahorro devuelve el aporte mensual necesario (si pasás meses) o los meses necesarios (si pasás aporte_mensual), con el interés estimado según la tasa anual de rendimiento que informa belo; sin tasa, interés null. Pasá meses o aporte_mensual, uno solo. / Read-only savings-goal estimate: monthly contribution or months needed, with estimated interest.",
+         "inputSchema": {"type": "object", "properties": {
+            "monto_meta": {"type": "string", "description": "Monto a juntar, string decimal / target amount"},
+            "ya_tengo": {"type": "string", "description": "Lo ya ahorrado, string decimal, default \"0.00\" / already saved"},
+            "meses": {"type": "integer", "minimum": 1, "maximum": 120, "description": "Plazo / months"},
+            "aporte_mensual": {"type": "string", "description": "Aporte por mes, string decimal / monthly contribution"}},
+            "required": ["monto_meta"], "additionalProperties": false}},
         {"name": "ver_guia",
          "description": "Devuelve la guía (skill) a seguir: perfil-cliente (perfilar al usuario), presupuesto-freelance (repartir lo cobrado), plan-ahorro-belo (plan de ahorro e inversión dentro de belo), salidas-freeticket (comprar entradas). Leela antes de aconsejar. / Returns the playbook for a task.",
          "inputSchema": {"type": "object", "properties": {
@@ -175,6 +199,9 @@ async fn call_tool(c: &Ctx, agent: &str, name: &str, a: &Value) -> Result<String
             Ok(json!({ "resultado": r }).to_string())
         }
         "ver_finanzas" => Ok(engine::finances(c).await?.to_string()),
+        "ver_cobros" => Ok(engine::collections(c, a).await?.to_string()),
+        "calcular_presupuesto" => Ok(engine::budget(c, a).await?.to_string()),
+        "simular_meta" => Ok(engine::goal(c, a).await?.to_string()),
         "ver_guia" => guia(&s("tema"))
             .map(Into::into)
             .ok_or_else(|| "tema desconocido: perfil-cliente, presupuesto-freelance, plan-ahorro-belo o salidas-freeticket".into()),

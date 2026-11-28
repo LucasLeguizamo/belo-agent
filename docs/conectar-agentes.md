@@ -7,6 +7,7 @@ belo-agent es una capa de reglas entre un agente y belo. El agente externo se co
 - Autenticación: `Authorization: Bearer <token>`. Los tokens se definen en el servidor con `AGENT_TOKENS="Grok:<token>,Claude Desktop:<token>"` (24+ caracteres cada uno, únicos). El nombre queda registrado como autor de cada propuesta en el panel.
 - Herramientas:
   - Finanzas (solo lectura): `ver_finanzas` (saldos con rendimiento, alcancías, cobrado en 30 y 90 días) y `ver_guia {tema}`, que devuelve la skill a seguir: `perfil-cliente`, `presupuesto-freelance`, `plan-ahorro-belo` o `salidas-freeticket`.
+  - Cuentas del servidor (solo lectura, centavos enteros, montos siempre string decimal, todo estimado): `ver_cobros {meses?: 1-6}` (cobros por bloque de 30 días, promedio y regularidad), `calcular_presupuesto {fijos, impuestos_pct, emergencia_pct?, ahorro_pct?, entretenimiento_pct?}` (base prudente y reparto redondeado para abajo; solo sugiere, no cambia `fun_pct`) y `simular_meta {monto_meta, ya_tengo?, meses? | aporte_mensual?}` (aporte o meses necesarios, con interés estimado si belo informa tasa). El bot pregunta y explica; no hace las cuentas.
   - Salidas: `ver_reglas`, `buscar_eventos {q?, city?}`, `ver_disponibilidad {slug}`, `proponer_compra {slug, ticket_type_id, qty, reason}`, `estado_compra {id}`.
 - Para agentes que leen la web: `GET /llms.txt` (índice) y `GET /guias/<tema>.md` (cada skill en markdown, sin token).
 
@@ -15,8 +16,8 @@ belo-agent es una capa de reglas entre un agente y belo. El agente externo se co
 Estos bots tienen memoria propia: belo-agent no guarda el perfil, lo guarda el bot.
 
 1. `ver_guia {tema: "perfil-cliente"}` → `ver_finanzas` → 6 preguntas → ficha `PERFIL BELO` que el bot guarda.
-2. `ver_guia {tema: "presupuesto-freelance"}` → reparto de lo cobrado y % de entretenimiento (la persona lo guarda en el panel).
-3. `ver_guia {tema: "plan-ahorro-belo"}` → plan de 3 a 5 pasos con montos y fechas. Lo ejecuta la persona en belo; el agente no mueve plata.
+2. `ver_guia {tema: "presupuesto-freelance"}` → `ver_cobros` → `calcular_presupuesto` → reparto de lo cobrado y % de entretenimiento (la persona lo guarda en el panel).
+3. `ver_guia {tema: "plan-ahorro-belo"}` → `simular_meta` por cada meta → plan de 3 a 5 pasos con montos y fechas. Lo ejecuta la persona en belo; el agente no mueve plata.
 4. A los 30 días o con un cobro grande: `ver_finanzas` otra vez y comparar con el plan.
 
 Las alcancías necesitan el permiso `vaults:read` en belo. Si conectaste belo antes de este cambio, volvé a conectarlo desde el panel para que aparezcan; mientras tanto vienen en `null`.

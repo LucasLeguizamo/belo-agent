@@ -4,7 +4,10 @@
 //! Nada de red con el estado tomado: cada operación con belo es
 //! decidir (lock) → hablar con belo (sin lock) → aplicar el resultado (lock).
 use crate::agent::cop;
-use crate::belo::{self, cop_to_cents, Quote, QuoteStatus, SimWallet, WalletError, TTL_SECS};
+use crate::belo::{
+    self, cents_to_dec, cop_to_cents, dec_to_cents, Quote, QuoteStatus, SimWallet, WalletError,
+    TTL_SECS,
+};
 use crate::policy::{self, usd, Decision};
 use crate::{freeticket, http, Ctx};
 use serde::{Deserialize, Serialize};
@@ -973,6 +976,219 @@ pub async fn finances(c: &Ctx) -> Result<Value, String> {
         .map_err(|e| format!("belo no respondió: {e}"))
 }
 
+const DAY: u64 = 86_400;
+
+fn err_belo(e: impl std::fmt::Display) -> String {
+    format!("belo no respondió: {e}")
+}
+
+/// Entero opcional en [lo, hi]; ausente → `def`. Un float o un string es error.
+fn int_arg(a: &Value, k: &str, def: Option<u64>, lo: u64, hi: u64) -> Result<u64, String> {
+    let bad = || format!("{k} tiene que ser un entero entre {lo} y {hi}");
+    match &a[k] {
+        Value::Null => def.ok_or_else(bad),
+        v => v.as_u64().filter(|n| (lo..=hi).contains(n)).ok_or_else(bad),
+    }
+}
+
+/// Monto string decimal → centavos exactos (más de 2 decimales con valor es error).
+fn money_arg(a: &Value, k: &str, def: Option<&str>) -> Result<i64, String> {
+    let raw = a[k].as_str().or(def);
+    let raw = raw.ok_or_else(|| format!("falta {k} (string decimal, ej. \"1500.00\")"))?;
+    dec_to_cents(raw, true).ok_or_else(|| {
+        format!("{k} inválido: usá un string decimal positivo con hasta 2 decimales")
+    })
+}
+
+fn regularity(blocks: &[i64]) -> &'static str {
+    let sum: i128 = blocks.iter().map(|b| *b as i128).sum();
+    if sum == 0 {
+        return "sin_historial";
+    }
+    let spread = (blocks.iter().max().unwrap() - blocks.iter().min().unwrap()) as i128;
+    // diferencia < 30 % del promedio (sum/n), sin dividir
+    if spread * 100 * (blocks.len() as i128) < 30 * sum {
+        "estable"
+    } else {
+        "irregular"
+    }
+}
+
+/// Solo lectura: cobros por bloque de 30 días (del más viejo al más nuevo), promedio y regularidad.
+pub async fn collections(c: &Ctx, a: &Value) -> Result<Value, String> {
+    let months = int_arg(a, "meses", Some(3), 1, 6)?;
+    let blocks = c.wallet.income_blocks(months).await.map_err(err_belo)?;
+    let at = belo::now();
+    let list: Vec<Value> = blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            let k = months - i as u64; // el bloque más viejo es el n.º `months` hacia atrás
+            json!({"desde": belo::iso_utc(at - k * 30 * DAY), "hasta": belo::iso_utc(at - (k - 1) * 30 * DAY),
+                   "cobrado": cents_to_dec(*b)})
+        })
+        .collect();
+    let avg = blocks.iter().sum::<i64>() / months as i64;
+    Ok(
+        json!({"moneda": c.wallet.currency(), "meses": list, "promedio": cents_to_dec(avg),
+              "regularidad": regularity(&blocks)}),
+    )
+}
+
+/// Reparto sugerido, en centavos. Redondea para abajo; si no entra, recorta entretenimiento, ahorro y
+/// emergencia (en ese orden) y devuelve el faltante que ni así se cubre (fijos + impuestos > base).
+fn split_budget(blocks: &[i64], fijos: i64, imp: u64, pcts: [u64; 3]) -> Value {
+    let avg = blocks.iter().sum::<i64>() / blocks.len().max(1) as i64;
+    let last = blocks.last().copied().unwrap_or(0);
+    let base = last.min(avg);
+    let pct = |p: u64| (base as i128 * p as i128 / 100) as i64;
+    let impuestos = pct(imp);
+    let [mut em, mut ah, mut ent] = pcts.map(pct);
+    let mut over = (fijos + impuestos + em + ah + ent - base).max(0);
+    let cut = over > 0;
+    for x in [&mut ent, &mut ah, &mut em] {
+        let t = over.min(*x);
+        *x -= t;
+        over -= t;
+    }
+    let alerta = if over > 0 {
+        Some(format!("Los gastos fijos más los impuestos superan la base prudente: faltan {}. Entretenimiento sugerido 0.", cents_to_dec(over)))
+    } else if cut {
+        Some("Los porcentajes no entran con los gastos fijos: se recortó entretenimiento, ahorro y emergencia, en ese orden.".to_string())
+    } else if base == 0 {
+        Some("Sin cobros en el período: no hay base para repartir.".to_string())
+    } else {
+        None
+    };
+    let sobra = (base - fijos - impuestos - em - ah - ent).max(0);
+    let sug = if base > 0 {
+        ent as i128 * 100 / base as i128
+    } else {
+        0
+    };
+    json!({
+        "base": {"cobrado_30d": cents_to_dec(last), "promedio_3m": cents_to_dec(avg), "base_prudente": cents_to_dec(base)},
+        "reparto": {"impuestos": cents_to_dec(impuestos), "fijos": cents_to_dec(fijos), "emergencia": cents_to_dec(em),
+                    "ahorro": cents_to_dec(ah), "entretenimiento": cents_to_dec(ent)},
+        "sobra": cents_to_dec(sobra),
+        "faltante": (over > 0).then(|| cents_to_dec(over)),
+        "alerta": alerta,
+        "entretenimiento_pct_sugerido": sug as i64,
+        "nota": "Solo una sugerencia, todo redondeado para abajo. El % de entretenimiento (fun_pct) lo guarda la persona en el panel.",
+    })
+}
+
+/// Solo lectura: base prudente = min(cobrado 30 días, promedio de 3 meses) y reparto sugerido.
+pub async fn budget(c: &Ctx, a: &Value) -> Result<Value, String> {
+    let fijos = money_arg(a, "fijos", None)?;
+    let imp = int_arg(a, "impuestos_pct", None, 0, 60)?;
+    let pcts = [
+        int_arg(a, "emergencia_pct", Some(15), 0, 100)?,
+        int_arg(a, "ahorro_pct", Some(10), 0, 100)?,
+        int_arg(a, "entretenimiento_pct", Some(5), 0, 100)?,
+    ];
+    if imp + pcts.iter().sum::<u64>() > 100 {
+        return Err("Los porcentajes suman más de 100".into());
+    }
+    let blocks = c.wallet.income_blocks(3).await.map_err(err_belo)?;
+    let mut r = split_budget(&blocks, fijos, imp, pcts);
+    r["moneda"] = c.wallet.currency().into();
+    Ok(r)
+}
+
+/// Saldo tras `meses` con aporte a fin de mes. Todo entero: factor con 9 decimales, redondeo hacia abajo.
+fn grow(ya: i64, aporte: i64, meses: u64, monthly: i128) -> i128 {
+    (0..meses).fold(ya as i128, |b, _| {
+        b * (1_000_000_000 + monthly) / 1_000_000_000 + aporte as i128
+    })
+}
+
+/// `bps`: tasa anual en centésimas de % (4.50 % = 450). None = sin rendimiento.
+fn simulate(
+    meta: i64,
+    ya: i64,
+    meses: Option<u64>,
+    aporte: Option<i64>,
+    bps: Option<i64>,
+) -> Value {
+    let m = bps.unwrap_or(0) as i128 * 100_000 / 12; // bps / 10000 / 12, con escala 1e9
+    let reach = |ap: i64, n: u64| grow(ya, ap, n, m) >= meta as i128;
+    let (meses, aporte) = match (meses, aporte) {
+        (Some(n), _) => {
+            // aporte mínimo que llega a la meta: la búsqueda binaria vale porque el saldo crece con el aporte
+            let (mut lo, mut hi) = (0i64, meta);
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if reach(mid, n) {
+                    hi = mid
+                } else {
+                    lo = mid + 1
+                }
+            }
+            (Some(n), lo)
+        }
+        // ponytail: tope de 100 años; más allá se dice que no llega.
+        (None, ap) => {
+            let ap = ap.unwrap_or(0);
+            let n = if ya >= meta {
+                Some(0)
+            } else {
+                (1..=1_200).find(|n| reach(ap, *n))
+            };
+            (n, ap)
+        }
+    };
+    let fin = meses.map(|n| grow(ya, aporte, n, m));
+    let interes = fin
+        .zip(meses)
+        .map(|(f, n)| f - ya as i128 - aporte as i128 * n as i128);
+    json!({
+        "estimado": true,
+        "monto_meta": cents_to_dec(meta), "ya_tengo": cents_to_dec(ya),
+        "meses": meses, "aporte_mensual": cents_to_dec(aporte),
+        "saldo_final_estimado": fin.map(|f| cents_to_dec(f as i64)),
+        "tasa_anual_pct": bps.map(cents_to_dec),
+        "interes_estimado": bps.and(interes).map(|i| cents_to_dec(i as i64)),
+        "nota": match (bps, meses) {
+            (_, None) => "Con ese aporte no se llega a la meta en 100 años. Estimado.",
+            (None, _) => "Estimado, sin intereses: sin rendimiento informado por belo.",
+            _ => "Estimado con la tasa de hoy, aporte a fin de mes, interés compuesto mensual y redondeo hacia abajo. La tasa puede cambiar.",
+        },
+    })
+}
+
+/// Solo lectura: cuánto aportar por mes (o en cuántos meses) para llegar a una meta, con interés estimado.
+pub async fn goal(c: &Ctx, a: &Value) -> Result<Value, String> {
+    let meta = money_arg(a, "monto_meta", None)?;
+    if meta == 0 {
+        return Err("monto_meta tiene que ser mayor a 0".into());
+    }
+    let ya = money_arg(a, "ya_tengo", Some("0"))?;
+    let meses = (!a["meses"].is_null())
+        .then(|| int_arg(a, "meses", None, 1, 120))
+        .transpose()?;
+    let aporte = (!a["aporte_mensual"].is_null())
+        .then(|| money_arg(a, "aporte_mensual", None))
+        .transpose()?;
+    match (meses, aporte) {
+        (Some(_), Some(_)) | (None, None) => {
+            return Err("Pasá meses o aporte_mensual, uno solo".into())
+        }
+        (None, Some(0)) => return Err("aporte_mensual tiene que ser mayor a 0".into()),
+        _ => {}
+    }
+    let bps = c
+        .wallet
+        .yield_rate()
+        .await
+        .map_err(err_belo)?
+        .and_then(|r| dec_to_cents(&r, false))
+        .filter(|b| *b <= 100_000); // más de 1000 % anual no es una tasa, es un dato mal leído
+    let mut r = simulate(meta, ya, meses, aporte, bps);
+    r["moneda"] = c.wallet.currency().into();
+    Ok(r)
+}
+
 pub async fn search_events(http: &reqwest::Client, q: &str, city: &str) -> Result<Value, String> {
     freeticket::search(http, q, city).await
 }
@@ -1480,5 +1696,169 @@ mod tests {
             .unwrap();
         assert_eq!(st, ("executed".to_string(), 3_000));
         assert_eq!(c.store.with(|s| s.spent_cents).await.unwrap(), 3_000);
+    }
+
+    fn fake_ctx(rate: Option<&str>) -> Ctx {
+        let f = FakeBelo::with_usdc("150.00");
+        f.s.lock().unwrap().rate = rate.map(Into::into);
+        Ctx {
+            store: Arc::new(Store::mem(state())),
+            wallet: Arc::new(AnyWallet::Fake(BeloWallet::new(f, "USDC", "BELOTAG"))),
+            admin_token: None,
+            agents: Arc::new(vec![]),
+            on_vercel: false,
+        }
+    }
+
+    fn sim_ctx() -> Ctx {
+        Ctx {
+            wallet: Arc::new(AnyWallet::Sim),
+            ..fake_ctx(None)
+        }
+    }
+
+    fn calls(c: &Ctx) -> usize {
+        match &*c.wallet {
+            AnyWallet::Fake(f) => f.api.s.lock().unwrap().calls.len(),
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn budget_rounds_down_and_reports_the_missing_amount() {
+        // base 100.01: 15 % = 15.0015 → 15.00 (nunca para arriba)
+        let r = split_budget(&[10_001; 3], 0, 0, [15, 10, 5]);
+        assert_eq!(r["reparto"]["emergencia"], "15.00");
+        assert_eq!(r["reparto"]["ahorro"], "10.00");
+        assert_eq!(r["reparto"]["entretenimiento"], "5.00");
+        // base prudente = el menor entre el último mes y el promedio
+        let r = split_budget(&[0, 0, 30_000], 0, 20, [15, 10, 5]);
+        assert_eq!(r["base"]["base_prudente"], "100.00");
+        // sobra: 300 - 100 fijos - 60 imp - 45 - 30 - 15 = 50
+        let r = split_budget(&[30_000; 3], 10_000, 20, [15, 10, 5]);
+        assert_eq!(r["reparto"]["impuestos"], "60.00");
+        assert_eq!(r["sobra"], "50.00");
+        assert!(r["alerta"].is_null() && r["faltante"].is_null());
+        // déficit: fijos + impuestos > base → faltante, entretenimiento 0
+        let r = split_budget(&[30_000; 3], 25_000, 20, [15, 10, 5]);
+        assert_eq!(r["faltante"], "10.00");
+        assert_eq!(r["reparto"]["entretenimiento"], "0.00");
+        assert_eq!(r["entretenimiento_pct_sugerido"], 0);
+        assert!(r["alerta"].as_str().unwrap().contains("superan"));
+        // fijos + impuestos entran pero con los porcentajes no: se recorta entretenimiento primero
+        let r = split_budget(&[30_000; 3], 18_000, 20, [15, 10, 5]);
+        assert!(r["faltante"].is_null() && r["alerta"].is_string());
+        assert_eq!(r["reparto"]["entretenimiento"], "0.00");
+        assert_eq!(r["reparto"]["ahorro"], "15.00");
+    }
+
+    #[test]
+    fn goal_months_vs_contribution_and_missing_rate() {
+        // sin tasa, por plazo: 1200 en 12 meses = 100/mes exacto, interés null
+        let r = simulate(120_000, 0, Some(12), None, None);
+        assert_eq!(r["aporte_mensual"], "100.00");
+        assert!(r["interes_estimado"].is_null() && r["tasa_anual_pct"].is_null());
+        assert!(r["nota"]
+            .as_str()
+            .unwrap()
+            .contains("sin rendimiento informado por belo"));
+        // 1000 en 7 meses: 142.857… → se redondea para arriba para llegar
+        let r = simulate(100_000, 0, Some(7), None, None);
+        assert_eq!(r["aporte_mensual"], "142.86");
+        // por aporte: 1000 con 300/mes → 4 meses
+        let r = simulate(100_000, 0, None, Some(30_000), None);
+        assert_eq!(r["meses"], 4);
+        // tasa 12 % anual (1 % mensual): 100/mes durante 2 meses = 201.00, interés 1.00
+        let r = simulate(20_100, 0, None, Some(10_000), Some(1_200));
+        assert_eq!(r["meses"], 2);
+        assert_eq!(r["interes_estimado"], "1.00");
+        assert_eq!(r["estimado"], true);
+        // ya alcanzada: 0 meses; con 0.01 por mes y sin tasa nunca llega: meses null
+        assert_eq!(simulate(100, 100, None, Some(1), None)["meses"], 0);
+        assert!(simulate(100_000, 0, None, Some(1), None)["meses"].is_null());
+    }
+
+    #[tokio::test]
+    async fn advisory_tools_with_fake_belo() {
+        let c = fake_ctx(Some("4.50"));
+        // 400 hace 1 día y 100.50 hace 35: bloques del más viejo al más nuevo
+        let r = collections(&c, &json!({"meses": 3})).await.unwrap();
+        let cobrado: Vec<&str> = r["meses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["cobrado"].as_str().unwrap())
+            .collect();
+        assert_eq!(cobrado, ["0.00", "100.50", "400.00"]);
+        assert_eq!(r["promedio"], "166.83");
+        assert_eq!(r["regularidad"], "irregular");
+        // presupuesto: base = min(400.00, 166.83)
+        let r = budget(&c, &json!({"fijos": "50.00", "impuestos_pct": 10}))
+            .await
+            .unwrap();
+        assert_eq!(r["base"]["base_prudente"], "166.83");
+        assert_eq!(r["reparto"]["impuestos"], "16.68");
+        // meta con tasa informada: interés estimado como string y aporte menor que sin tasa
+        let r = goal(&c, &json!({"monto_meta": "1200.00", "meses": 12}))
+            .await
+            .unwrap();
+        assert!(r["interes_estimado"].is_string() && r["tasa_anual_pct"] == "4.50");
+        assert!(dec_to_cents(r["aporte_mensual"].as_str().unwrap(), true).unwrap() < 10_000);
+        // sin tasa: interés null y nota
+        let r = goal(
+            &fake_ctx(None),
+            &json!({"monto_meta": "1200.00", "meses": 12}),
+        )
+        .await
+        .unwrap();
+        assert!(r["interes_estimado"].is_null());
+        assert!(r["nota"].as_str().unwrap().contains("sin rendimiento"));
+    }
+
+    #[tokio::test]
+    async fn advisory_tools_reject_bad_input_without_touching_belo() {
+        let c = fake_ctx(Some("4.50"));
+        let c = &c;
+        let b = |v: Value| async move { budget(c, &v).await };
+        let g = |v: Value| async move { goal(c, &v).await };
+        for e in [
+            collections(c, &json!({"meses": 7})).await,
+            collections(c, &json!({"meses": "3"})).await,
+            b(json!({"fijos": "12.345", "impuestos_pct": 10})).await,
+            b(json!({"fijos": "-5", "impuestos_pct": 10})).await,
+            b(json!({"fijos": "10.00"})).await,
+            b(json!({"fijos": "10.00", "impuestos_pct": 61})).await,
+            b(json!({"fijos": "10.00", "impuestos_pct": 10.5})).await,
+            b(json!({"fijos": "10.00", "impuestos_pct": 60, "ahorro_pct": 50})).await,
+            g(json!({"monto_meta": "100.00"})).await,
+            g(json!({"monto_meta": "100.00", "meses": 6, "aporte_mensual": "10.00"})).await,
+            g(json!({"monto_meta": "100.00", "meses": 121})).await,
+            g(json!({"monto_meta": "0.00", "meses": 6})).await,
+            g(json!({"monto_meta": 100, "meses": 6})).await,
+            g(json!({"monto_meta": "100.00", "aporte_mensual": "0.00"})).await,
+        ] {
+            assert!(e.is_err(), "{e:?}");
+        }
+        assert_eq!(calls(c), 0);
+    }
+
+    #[tokio::test]
+    async fn advisory_tools_work_in_sim() {
+        let c = sim_ctx();
+        let r = collections(&c, &json!({})).await.unwrap();
+        assert_eq!(r["meses"].as_array().unwrap().len(), 3);
+        assert_eq!(r["regularidad"], "estable");
+        let r = budget(&c, &json!({"fijos": "100.00", "impuestos_pct": 20}))
+            .await
+            .unwrap();
+        assert!(r["reparto"]["entretenimiento"].is_string());
+        let r = goal(
+            &c,
+            &json!({"monto_meta": "500.00", "aporte_mensual": "100.00"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r["meses"], 5);
+        assert!(r["interes_estimado"].is_null());
     }
 }
