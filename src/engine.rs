@@ -1342,8 +1342,8 @@ mod tests {
             })
             .await
             .unwrap();
-        // cliente propio: el global puede venir del runtime de otro test
-        let http = reqwest::Client::new();
+        // CI fuerza un proxy inexistente para cortar la red; el FreeTicket falso es local
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
         issue_tickets(&c, &http, &b2b).await;
         issue_tickets(&c, &http, &b2b).await; // refrescos repetidos no emiten otra
         assert_eq!(HITS.load(SeqCst), 1);
