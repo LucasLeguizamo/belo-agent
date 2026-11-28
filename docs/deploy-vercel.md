@@ -33,7 +33,7 @@ Nada de esto lo ejecuta el repo: crea recursos en tu cuenta. El código ya queda
    curl -s $URL/mcp -H "authorization: Bearer $AGENT_TOKEN" -H 'content-type: application/json' \
      -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
    ```
-   Abrí `$URL` en el navegador: el panel pide el `ADMIN_TOKEN` y lo guarda en `localStorage`.
+   Abrí `$URL` en el navegador: el panel pide el `ADMIN_TOKEN` una vez y lo cambia por una cookie HttpOnly (12 h); la página nunca lo guarda.
 
 Después, conectá agentes con [conectar-agentes.md](conectar-agentes.md).
 

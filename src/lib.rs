@@ -75,10 +75,49 @@ pub fn ct_eq(a: &str, b: &str) -> bool {
     d == 0
 }
 
+/// Token del panel: cookie HttpOnly `admin` (navegador) o `Authorization: Bearer` (curl).
+fn admin_given(h: &HeaderMap) -> Option<&str> {
+    bearer(h).or_else(|| {
+        h.get_all(header::COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(';'))
+            .find_map(|kv| kv.trim().strip_prefix("admin="))
+    })
+}
+
+pub const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; object-src 'none'; frame-ancestors 'none'";
+
+#[derive(Deserialize)]
+struct LoginIn {
+    token: String,
+}
+
+/// Cambia el ADMIN_TOKEN por una cookie HttpOnly + SameSite=Strict (la página nunca lo guarda).
+async fn login(State(c): State<Ctx>, Json(l): Json<LoginIn>) -> Response {
+    let Some(t) = &c.admin_token else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "El panel no usa token"})),
+        )
+            .into_response();
+    };
+    if !ct_eq(l.token.trim(), t) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "Token inválido"})),
+        )
+            .into_response();
+    }
+    let secure = if c.on_vercel { "; Secure" } else { "" };
+    let cookie = format!("admin={t}; HttpOnly; SameSite=Strict; Path=/api; Max-Age=43200{secure}");
+    (StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)]).into_response()
+}
+
 /// Con token: tiene que coincidir. Sin token: solo se deja pasar en local (127.0.0.1); en Vercel, 503.
 fn panel_gate(c: &Ctx, h: &HeaderMap) -> Result<(), (StatusCode, &'static str)> {
     match (&c.admin_token, c.on_vercel) {
-        (Some(t), _) if bearer(h).is_some_and(|g| ct_eq(g, t)) => Ok(()),
+        (Some(t), _) if admin_given(h).is_some_and(|g| ct_eq(g, t)) => Ok(()),
         (Some(_), _) => Err((
             StatusCode::UNAUTHORIZED,
             "Falta o es inválido el ADMIN_TOKEN",
@@ -249,8 +288,23 @@ pub fn app(ctx: Ctx) -> Router {
     Router::new()
         .route(
             "/",
-            get(|| async { Html(include_str!("../public/index.html")) }),
+            get(|| async {
+                (
+                    [(header::CONTENT_SECURITY_POLICY, CSP)],
+                    Html(include_str!("../public/index.html")),
+                )
+            }),
         )
+        .route(
+            "/app.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../public/app.js"),
+                )
+            }),
+        )
+        .route("/api/login", post(login))
         .route(
             "/mcp",
             post(mcp::handle).get(|| async { StatusCode::METHOD_NOT_ALLOWED }),
@@ -540,6 +594,50 @@ mod tests {
         let (code, _, v) = send(&c, "GET", "/api/state", Some("secreto"), Value::Null).await;
         assert_eq!(code, StatusCode::OK);
         assert!(v["wallet"]["sim"].as_bool().unwrap());
+    }
+
+    #[tokio::test]
+    async fn panel_has_csp_and_login_sets_httponly_cookie() {
+        let c = ctx(Some("secreto"), true);
+        let res = app(c.clone())
+            .oneshot(Req::get("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let csp = res.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap();
+        assert!(
+            csp.contains("script-src 'self'") && !csp.contains("script-src 'self' 'unsafe-inline'")
+        );
+        let (code, _, _) = send(&c, "POST", "/api/login", None, json!({"token": "mal"})).await;
+        assert_eq!(code, StatusCode::UNAUTHORIZED);
+        let (code, h, _) = send(&c, "POST", "/api/login", None, json!({"token": "secreto"})).await;
+        assert_eq!(code, StatusCode::NO_CONTENT);
+        let cookie = h[header::SET_COOKIE].to_str().unwrap();
+        for f in ["HttpOnly", "SameSite=Strict", "Secure", "Path=/api"] {
+            assert!(cookie.contains(f), "{cookie}");
+        }
+        // la cookie abre el panel igual que el bearer (Upstash falta, así que llega al 503 de plata, no al 401)
+        let res = app(c.clone())
+            .oneshot(
+                Req::get("/api/state")
+                    .header(header::COOKIE, "otra=1; admin=secreto")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let res = app(c)
+            .oneshot(
+                Req::get("/api/state")
+                    .header(header::COOKIE, "admin=otro")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[test]
