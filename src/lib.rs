@@ -389,6 +389,31 @@ async fn belo_callback(
     }
 }
 
+/// Índice para agentes (llmstxt.org): qué es, cómo conectarse y las guías en markdown.
+async fn llms_txt() -> impl IntoResponse {
+    let guias: String = mcp::GUIAS
+        .iter()
+        .map(|(n, t)| {
+            let desc = t
+                .lines()
+                .find_map(|l| l.strip_prefix("description: "))
+                .unwrap_or("");
+            format!("- [{n}](/guias/{n}.md): {desc}\n")
+        })
+        .collect();
+    (
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        format!(
+            "# belo-agent\n\n> Capa de reglas entre un agente (Grok, Instinct, Claude) y la cuenta de belo de un freelancer: \
+perfila, arma presupuesto y plan de ahorro con sus cobros reales, y compra entradas de FreeTicket dentro de reglas que fija la persona. \
+El agente solo lee y propone; mover plata lo aprueba la persona en belo.\n\n\
+## Conectarse\n\n- MCP (Streamable HTTP, JSON): POST /mcp con `Authorization: Bearer <token de agente>`. \
+Herramientas: ver_finanzas, ver_guia, ver_reglas, buscar_eventos, ver_disponibilidad, proponer_compra, estado_compra.\n\n\
+## Guías\n\n{guias}"
+        ),
+    )
+}
+
 pub fn app(ctx: Ctx) -> Router {
     let api = Router::new()
         .route("/state", get(state))
@@ -414,6 +439,17 @@ pub fn app(ctx: Ctx) -> Router {
                     [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
                     include_str!("../public/app.js"),
                 )
+            }),
+        )
+        .route("/llms.txt", get(llms_txt))
+        .route(
+            "/guias/{tema}",
+            get(|Path(t): Path<String>| async move {
+                match mcp::guia(t.trim_end_matches(".md")) {
+                    Some(g) => ([(header::CONTENT_TYPE, "text/markdown; charset=utf-8")], g)
+                        .into_response(),
+                    None => StatusCode::NOT_FOUND.into_response(),
+                }
             }),
         )
         .route("/api/login", post(login))
@@ -576,6 +612,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn agent_docs_are_public_markdown() {
+        let app = app(ctx(Some("secreto"), false));
+        let get = |uri: &str| Req::get(uri).body(Body::empty()).unwrap();
+        let res = app.clone().oneshot(get("/llms.txt")).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let txt =
+            String::from_utf8(to_bytes(res.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap();
+        for (n, _) in mcp::GUIAS {
+            assert!(txt.contains(&format!("/guias/{n}.md")), "{n}");
+        }
+        let res = app
+            .clone()
+            .oneshot(get("/guias/perfil-cliente.md"))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let res = app.oneshot(get("/guias/nada.md")).await.unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
     async fn mcp_without_or_with_unknown_token_is_401() {
         let c = ctx(None, false);
         let call = rpc(
@@ -632,6 +689,8 @@ mod tests {
                 "buscar_eventos",
                 "ver_disponibilidad",
                 "proponer_compra",
+                "ver_finanzas",
+                "ver_guia",
                 "estado_compra"
             ]
         );
@@ -688,6 +747,43 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("budget"));
+        // Finanzas (simulado) y guías: solo lectura.
+        let call =
+            |name: &str, args: Value| rpc("tools/call", json!({"name": name, "arguments": args}));
+        let (_, _, v) = send(
+            &c,
+            "POST",
+            "/mcp",
+            Some("tok1"),
+            call("ver_finanzas", json!({})),
+        )
+        .await;
+        assert_eq!(v["result"]["isError"], false);
+        assert!(v["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("cobrado_30d"));
+        let (_, _, v) = send(
+            &c,
+            "POST",
+            "/mcp",
+            Some("tok1"),
+            call("ver_guia", json!({"tema": "plan-ahorro-belo"})),
+        )
+        .await;
+        assert!(v["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("# Plan de ahorro"));
+        let (_, _, v) = send(
+            &c,
+            "POST",
+            "/mcp",
+            Some("tok1"),
+            call("ver_guia", json!({"tema": "../x"})),
+        )
+        .await;
+        assert_eq!(v["result"]["isError"], true);
         let mut h = HeaderMap::new();
         h.insert(header::AUTHORIZATION, "Bearer tok2".parse().unwrap());
         assert_eq!(mcp::authenticate(&c, &h).as_deref(), Some("Claude Desktop"));

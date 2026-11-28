@@ -965,6 +965,14 @@ pub async fn rules(c: &Ctx) -> Result<Value, String> {
     c.store.with(|s| s.rules_json()).await
 }
 
+/// Solo lectura: saldos, rendimiento, alcancías y cobros, para armar perfil y plan de ahorro.
+pub async fn finances(c: &Ctx) -> Result<Value, String> {
+    c.wallet
+        .finances(&c.store)
+        .await
+        .map_err(|e| format!("belo no respondió: {e}"))
+}
+
 pub async fn search_events(http: &reqwest::Client, q: &str, city: &str) -> Result<Value, String> {
     freeticket::search(http, q, city).await
 }

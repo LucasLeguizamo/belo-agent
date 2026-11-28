@@ -8,6 +8,14 @@
     {
       "source": "/mcp",
       "destination": "/api/axum"
+    },
+    {
+      "source": "/llms.txt",
+      "destination": "/api/axum"
+    },
+    {
+      "source": "/guias/(.*)",
+      "destination": "/api/axum"
     }
   ],
   "headers": [
