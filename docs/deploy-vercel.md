@@ -11,7 +11,7 @@ Nada de esto lo ejecuta el repo: crea recursos en tu cuenta. El código ya queda
    | Variable | Para qué |
    |---|---|
    | `ADMIN_TOKEN` | **Obligatoria.** Sin ella el panel responde 503. Generá una larga: `openssl rand -hex 24`. |
-   | `AGENT_TOKENS` | `Grok:tok1,Claude Desktop:tok2` (nombre:token). Sin tokens, nadie entra por `/mcp`. |
+   | `AGENT_TOKENS` | `Grok:<token>,Claude Desktop:<token>` (nombre:token). Cada token: 24+ caracteres, único y distinto de `ADMIN_TOKEN`; si no, el servicio no arranca. Sin tokens, nadie entra por `/mcp`. |
    | `ANTHROPIC_API_KEY` | Solo para el chat del panel. |
    | `BELO_MODE` | `sim` (lo único implementado). |
    | `BELO_DESTINATION` | Destino fijo del pago. |

@@ -28,6 +28,47 @@ pub fn parse_tokens(s: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+pub const MIN_TOKEN_LEN: usize = 24;
+
+/// Reglas de los tokens: largos, únicos, ninguno igual al de admin y sin nombres reservados.
+/// Los mensajes nunca incluyen el token.
+pub fn validate_tokens(admin: Option<&str>, agents: &[(String, String)]) -> Result<(), String> {
+    let short = |t: &str| t.chars().count() < MIN_TOKEN_LEN;
+    if admin.is_some_and(short) {
+        return Err(format!(
+            "ADMIN_TOKEN tiene que tener al menos {MIN_TOKEN_LEN} caracteres"
+        ));
+    }
+    for (i, (name, tok)) in agents.iter().enumerate() {
+        if short(tok) {
+            return Err(format!(
+                "El token del agente \"{name}\" tiene que tener al menos {MIN_TOKEN_LEN} caracteres"
+            ));
+        }
+        if [crate::engine::PANEL_AGENT, "Panel"].contains(&name.as_str()) {
+            return Err(format!(
+                "\"{name}\" es un nombre reservado: usá otro en AGENT_TOKENS"
+            ));
+        }
+        if admin.is_some_and(|a| ct_eq(a, tok)) {
+            return Err(format!(
+                "El token del agente \"{name}\" es igual a ADMIN_TOKEN"
+            ));
+        }
+        for (n2, t2) in &agents[..i] {
+            if n2 == name {
+                return Err(format!(
+                    "Nombre de agente repetido en AGENT_TOKENS: \"{name}\""
+                ));
+            }
+            if ct_eq(t2, tok) {
+                return Err(format!("\"{n2}\" y \"{name}\" comparten el mismo token"));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn tools() -> Value {
     json!([
         {"name": "ver_reglas",

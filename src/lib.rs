@@ -509,4 +509,34 @@ mod tests {
         );
         assert!(ct_eq("abc", "abc") && !ct_eq("abc", "abd") && !ct_eq("abc", "abcd"));
     }
+
+    #[test]
+    fn validates_tokens() {
+        let long = |c: char| c.to_string().repeat(mcp::MIN_TOKEN_LEN);
+        let ag = |v: &[(&str, String)]| -> Vec<(String, String)> {
+            v.iter().map(|(n, t)| (n.to_string(), t.clone())).collect()
+        };
+        let (a, b, c) = (long('a'), long('b'), long('c'));
+        assert!(
+            mcp::validate_tokens(Some(&a), &ag(&[("Grok", b.clone()), ("Claude", c.clone())]))
+                .is_ok()
+        );
+        assert!(mcp::validate_tokens(None, &[]).is_ok());
+        let bad = [
+            mcp::validate_tokens(Some("corto"), &[]),
+            mcp::validate_tokens(None, &ag(&[("Grok", "corto".into())])),
+            mcp::validate_tokens(Some(&a), &ag(&[("Grok", a.clone())])),
+            mcp::validate_tokens(None, &ag(&[("Grok", b.clone()), ("Grok", c.clone())])),
+            mcp::validate_tokens(None, &ag(&[("Grok", b.clone()), ("Otro", b.clone())])),
+            mcp::validate_tokens(None, &ag(&[("Panel", b.clone())])),
+            mcp::validate_tokens(None, &ag(&[(engine::PANEL_AGENT, b.clone())])),
+        ];
+        for r in bad {
+            let e = r.unwrap_err();
+            assert!(
+                !e.contains(&a) && !e.contains(&b),
+                "el error no muestra el token: {e}"
+            );
+        }
+    }
 }

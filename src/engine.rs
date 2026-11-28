@@ -420,6 +420,11 @@ fn safe_link(u: Option<String>) -> Option<String> {
 
 /// Falla rápido al arrancar si la config no sirve.
 pub fn config_check() -> Result<(), String> {
+    let var = |k| std::env::var(k).ok().filter(|v| !v.is_empty());
+    crate::mcp::validate_tokens(
+        var("ADMIN_TOKEN").as_deref(),
+        &crate::mcp::parse_tokens(&var("AGENT_TOKENS").unwrap_or_default()),
+    )?;
     match std::env::var("BELO_MODE").as_deref() {
         Ok("sim") | Err(_) => Ok(()),
         Ok("real") => Err("BELO_MODE=real todavía no está implementado: usá BELO_MODE=sim".into()),
