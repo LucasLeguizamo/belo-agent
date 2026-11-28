@@ -42,6 +42,8 @@ Belo expone un [MCP](docs/belo-mcp.md) en `https://b2b.belo.app/mcp` (OAuth, per
 - El modelo nunca ve las herramientas de "Operar": el servidor cotiza con un destino fijo y compara monto, destino y moneda antes de mostrar el link.
 - Crear la orden real con `POST /api/public/orders`. Queda abierto cómo se paga en COP con plata de Belo.
 
+Para conectar agentes externos por MCP (Grok, Claude, …) mirá [`docs/conectar-agentes.md`](docs/conectar-agentes.md); para desplegar en Vercel, [`docs/deploy-vercel.md`](docs/deploy-vercel.md).
+
 Pendientes que dependen de terceros (acceso al MCP desde nuestra red, nombres de las herramientas, cómo se entera el agente de la confirmación) están listados en el plan.
 
 ## Arquitectura
@@ -63,7 +65,7 @@ flowchart LR
 - `src/belo.rs`: la billetera Belo simulada. La conversión redondea hacia arriba para no cobrar nunca de menos.
 - `src/freeticket.rs`: el cliente de la API pública de FreeTicket.
 - `src/agent.rs`: el loop de herramientas con Claude (modelo `claude-opus-5-5`, HTTP directo a la Messages API).
-- `src/main.rs`: el servidor axum, con el panel en `static/index.html`.
+- `src/main.rs`: el servidor axum, con el panel en `public/index.html`.
 
 ## Correrlo
 

@@ -1,0 +1,8 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "functions": { "api/axum.rs": { "maxDuration": 120 } },
+  "rewrites": [
+    { "source": "/api/(.*)", "destination": "/api/axum" },
+    { "source": "/mcp", "destination": "/api/axum" }
+  ]
+}

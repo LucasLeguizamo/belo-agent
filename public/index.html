@@ -30,6 +30,9 @@
   .row { display:flex; gap:8px; margin-top:10px; }
   .tag { font-size:11px; padding:2px 7px; border-radius:99px; border:1px solid currentColor; text-transform:uppercase; }
   .compra { color:var(--ok); } .pendiente { color:var(--warn); } .rechazada, .error { color:var(--bad); } .reglas { color:var(--mut); }
+  .card.expired, .card.rejected { opacity:.5; }
+  .awaiting_belo { color:var(--acc); } .pending_human { color:var(--warn); } .executed { color:var(--ok); } .expired { color:var(--mut); } .rejected { color:var(--bad); }
+  .esperando { color:var(--acc); } .vencida { color:var(--mut); }
   .chips button { margin:0 6px 6px 0; font-size:13px; padding:6px 10px; }
   @media (max-width: 1000px) { main { grid-template-columns:1fr; height:auto; } }
 </style>
@@ -66,8 +69,8 @@
   </section>
 
   <section>
-    <h2>Esperan tu aprobación</h2>
-    <div id="pending"><div class="mut">Nada pendiente.</div></div>
+    <h2>Propuestas de agentes</h2>
+    <div id="pending"><div class="mut">Ninguna todavía.</div></div>
     <h2 style="margin-top:24px">Qué hizo el agente</h2>
     <div id="log"><div class="mut">Todavía nada.</div></div>
   </section>
@@ -88,18 +91,39 @@ function render(s) {
     f.budget.value = s.rules.budget_cents / 100; f.auto.value = s.rules.auto_approve_max_cents / 100;
     f.max.value = s.rules.max_tickets; f.paused.checked = s.rules.paused;
   }
-  $("#pending").innerHTML = s.pending.length ? s.pending.map((p) => `
-    <div class="card pend"><b>${p.quantity} × ${esc(p.ticket_type)}</b> · ${esc(p.event_name)}<br>
+  const label = { pending_human: "espera tu aprobación", awaiting_belo: "espera confirmación en belo", executed: "comprada", rejected: "rechazada", expired: "vencida" };
+  const left = (p) => { const m = Math.max(0, Math.floor((p.expires_at * 1000 - Date.now()) / 60000)); return ` · vence en ${m} min`; };
+  $("#pending").innerHTML = s.proposals.length ? [...s.proposals].reverse().map((p) => `
+    <div class="card ${p.status}"><span class="tag ${p.status}">${label[p.status]}</span> <span class="mut">${esc(p.agent)}${p.status === "pending_human" || p.status === "awaiting_belo" ? left(p) : ""}</span><br>
+      <b>${p.quantity} × ${esc(p.ticket_type)}</b> · ${esc(p.event_name)}<br>
       <span class="mut">${cop(p.total_cop)} = ${usd(p.total_cents)}</span><br>
-      <span class="mut">Por qué: ${esc(p.reason)}</span><br><span class="pendiente">${esc(p.why_approval)}</span>
-      <div class="row"><button onclick="decide(${p.id},'approve')">Aprobar</button><button class="ghost" onclick="decide(${p.id},'reject')">Rechazar</button></div>
-    </div>`).join("") : '<div class="mut">Nada pendiente.</div>';
+      <span class="mut">Por qué: ${esc(p.reason)}</span>
+      ${p.why_approval && p.status === "pending_human" ? `<br><span class="pendiente">${esc(p.why_approval)}</span>` : ""}
+      ${p.status === "pending_human" ? `<div class="row"><button onclick="decide(${p.id},'approve')">Aprobar</button><button class="ghost" onclick="decide(${p.id},'reject')">Rechazar</button></div>` : ""}
+      ${p.status === "awaiting_belo" && p.approval_url ? `<div class="row"><a href="${esc(p.approval_url)}" target="_blank" rel="noopener">Confirmar en belo</a></div>` : ""}
+      ${p.status === "awaiting_belo" && s.wallet.sim ? `<div class="row"><button onclick="decide(${p.id},'confirm')">Confirmar en belo (simulado)</button></div>` : ""}
+    </div>`).join("") : '<div class="mut">Ninguna todavía.</div>';
   $("#log").innerHTML = s.log.length ? [...s.log].reverse().map((l) => `
-    <div class="card"><span class="tag ${l.kind}">${l.kind}</span> <span class="mut">${new Date(l.ts * 1000).toLocaleTimeString()}</span><div style="margin-top:6px">${esc(l.text)}</div></div>`).join("") : '<div class="mut">Todavía nada.</div>';
+    <div class="card"><span class="tag ${l.kind}">${l.kind}</span> <span class="mut">${esc(l.agent)} · ${new Date(l.ts * 1000).toLocaleTimeString()}</span><div style="margin-top:6px">${esc(l.text)}</div></div>`).join("") : '<div class="mut">Todavía nada.</div>';
 }
 
-const refresh = async () => render(await (await fetch("/api/state")).json());
-const post = (url, body) => fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body ?? {}) });
+// Token del panel (ADMIN_TOKEN) en localStorage; sesión de chat por pestaña (sessionStorage).
+const lget = (k) => { try { return localStorage.getItem(k) || ""; } catch { return ""; } };
+const sid = (() => { try { return sessionStorage.sid ||= crypto.randomUUID(); } catch { return "default"; } })();
+let asking = false;
+async function api(url, init = {}) {
+  const go = () => fetch(url, { ...init, headers: { ...init.headers, authorization: "Bearer " + lget("admin"), "x-session": sid } });
+  let r = await go();
+  if (r.status === 401 && !asking) {
+    asking = true;
+    const t = prompt("Token del panel (ADMIN_TOKEN):");
+    asking = false;
+    if (t) { try { localStorage.setItem("admin", t.trim()); } catch {} r = await go(); }
+  }
+  return r;
+}
+const refresh = async () => { const r = await api("/api/state"); if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.status); render(await r.json()); };
+const post = (url, body) => api(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body ?? {}) });
 
 async function decide(id, action) { const r = await post(`/api/proposals/${id}/${action}`); if (r.ok) render(await r.json()); }
 
@@ -112,7 +136,7 @@ async function ask(q) {
   try {
     const r = await post("/api/chat", { message: q });
     wait.textContent = r.ok ? (await r.json()).reply : "Error: " + (await r.text());
-  } finally { btn.disabled = false; refresh(); }
+  } finally { btn.disabled = false; refresh().catch(() => {}); }
 }
 
 $("#send").onsubmit = (e) => { e.preventDefault(); const t = e.target.q; ask(t.value); t.value = ""; };
@@ -123,7 +147,8 @@ $("#rules").onsubmit = async (e) => {
   const r = await post("/api/rules", { budget_cents: Math.round(f.budget.value * 100), auto_approve_max_cents: Math.round(f.auto.value * 100), max_tickets: +f.max.value, paused: f.paused.checked });
   if (r.ok) render(await r.json());
 };
-refresh();
+refresh().catch((e) => bubble("No se pudo abrir el panel: " + e.message, "a"));
+setInterval(() => refresh().catch(() => {}), 3000);
 </script>
 </body>
 </html>

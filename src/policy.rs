@@ -17,8 +17,13 @@ pub enum Decision {
     Reject(String),
 }
 
+/// `spent` ya incluye lo gastado + lo pendiente + lo que espera confirmación en belo;
+/// `balance` es el saldo libre (sin lo reservado por cotizaciones vivas).
 pub fn evaluate(r: &Rules, spent: i64, balance: i64, amount: i64, qty: u32) -> Decision {
     use Decision::*;
+    if amount <= 0 {
+        return Reject("El monto de la compra tiene que ser mayor a cero.".into());
+    }
     if r.paused {
         return Reject("El agente está pausado: no puede gastar.".into());
     }
@@ -94,6 +99,8 @@ mod tests {
             ..rules()
         };
         assert!(matches!(evaluate(&paused, 0, 15_000, 100, 1), Reject(_)));
+        assert!(matches!(evaluate(&r, 0, 15_000, 0, 1), Reject(_))); // monto 0
+        assert!(matches!(evaluate(&r, 0, 15_000, -500, 1), Reject(_)));
         assert_eq!(usd(2_518), "25.18 USD");
     }
 }
