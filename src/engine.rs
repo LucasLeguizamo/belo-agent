@@ -363,13 +363,16 @@ impl AppState {
         self.close(i, Status::Executed, "compra", text);
     }
 
-    pub fn attach_sale(&mut self, id: u64, r: Result<String, String>) {
+    pub fn attach_sale(&mut self, id: u64, r: Result<String, String>, qr_err: Option<String>) {
         let Ok(i) = self.idx(id) else { return };
         let agent = self.proposals[i].agent.clone();
         match r {
             Ok(sale) => {
                 self.proposals[i].ft_sale = Some(sale.clone());
-                self.log("compra", &agent, format!("Entrada emitida en FreeTicket (venta {sale}). El QR llega por correo."));
+                match qr_err {
+                    None => self.log("compra", &agent, format!("Entrada emitida en FreeTicket (venta {sale}). El QR llega por correo.")),
+                    Some(e) => self.log("error", &agent, format!("Entrada emitida en FreeTicket (venta {sale}) pero el correo con el QR no salió ({e}). Reenvialo desde FreeTicket.")),
+                }
             }
             Err(e) => self.log(
                 "error",
@@ -863,8 +866,13 @@ async fn issue_tickets(c: &Ctx, http: &reqwest::Client, b2b: &freeticket::B2b) {
             continue;
         }
         let notes = format!("Pagado con belo (transacción {tx}) por belo-agent, propuesta {id}");
-        let r = freeticket::issue_sale(http, b2b, &tt, qty, &notes).await;
-        let _ = c.store.with(|s| s.attach_sale(id, r)).await;
+        let idem = format!("belo-agent-{id}-{tx}");
+        let r = freeticket::issue_sale(http, b2b, &tt, qty, &notes, &idem).await;
+        let qr = match &r {
+            Ok(sale) => freeticket::send_qr(http, b2b, sale).await.err(),
+            Err(_) => None,
+        };
+        let _ = c.store.with(|s| s.attach_sale(id, r, qr)).await;
     }
 }
 
@@ -1306,18 +1314,34 @@ mod tests {
     async fn paid_purchase_issues_one_real_ticket_once() {
         use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
         static HITS: AtomicUsize = AtomicUsize::new(0);
-        let app = axum::Router::new().route(
-            "/api/v1/sales",
-            axum::routing::post(
-                |h: axum::http::HeaderMap, b: axum::Json<Value>| async move {
-                    HITS.fetch_add(1, SeqCst);
-                    assert_eq!(h["authorization"], "Bearer ft_test");
-                    assert_eq!(b["comp"], false);
-                    assert_eq!(b["items"][0]["ticketTypeId"], "tt");
-                    axum::Json(json!({"data": {"id": "sale-42"}}))
-                },
-            ),
-        );
+        static RESENDS: AtomicUsize = AtomicUsize::new(0);
+        let app = axum::Router::new()
+            .route(
+                "/api/v1/sales",
+                axum::routing::post(
+                    |h: axum::http::HeaderMap, b: axum::Json<Value>| async move {
+                        HITS.fetch_add(1, SeqCst);
+                        assert_eq!(h["authorization"], "Bearer ft_test");
+                        assert_eq!(b["comp"], false);
+                        assert_eq!(b["items"][0]["ticketTypeId"], "tt");
+                        assert!(h.contains_key("idempotency-key"));
+                        axum::Json(json!({"data": {"id": "sale-42"}}))
+                    },
+                ),
+            )
+            .route(
+                "/api/v1/sales/sale-42/tickets",
+                axum::routing::get(|| async {
+                    axum::Json(json!({"data": [{"ticketCode": "QR1"}]}))
+                }),
+            )
+            .route(
+                "/api/v1/tickets/QR1/resend",
+                axum::routing::post(|| async {
+                    RESENDS.fetch_add(1, SeqCst);
+                    axum::Json(json!({"data": {"ok": true}}))
+                }),
+            );
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", l.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(l, app).await });
@@ -1347,6 +1371,7 @@ mod tests {
         issue_tickets(&c, &http, &b2b).await;
         issue_tickets(&c, &http, &b2b).await; // refrescos repetidos no emiten otra
         assert_eq!(HITS.load(SeqCst), 1);
+        assert_eq!(RESENDS.load(SeqCst), 1); // un solo correo con todos los QR
         let sale = c
             .store
             .with(|s| s.proposals[0].ft_sale.clone())
