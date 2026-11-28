@@ -1,5 +1,9 @@
 # Rust agent engineer: diagnóstico para pasar a belo real
 
+> **Reporte histórico.** Las referencias `archivo:línea` son del código del commit [`8a759d7`](https://github.com/LucasLeguizamo/belo-agent/tree/8a759d7), antes de la capa de reglas. Ese código ya no existe así: `src/main.rs` pasó a `src/lib.rs` (router), `src/engine.rs` (núcleo), `src/mcp.rs`, `src/store.rs` y `src/belo_real.rs`. El producto giró a **capa de reglas agnóstica** (MCP propio para cualquier agente), ver PRD #3 y [plan.md](plan.md).
+>
+> Estado: lock liberado durante la red (#21), estados `AwaitingBelo`/`Review` y reserva de presupuesto (#21, #23), espera sin `tokio::spawn` (se resuelve al leer, apto para serverless). Se descartó `rmcp`: el cliente MCP y OAuth van a mano en `src/belo_real.rs`.
+
 Estado: `cargo test` da 3/3 ok (rustc 1.96). No corrí nada contra belo ni contra Claude: no hay OAuth ni `ANTHROPIC_API_KEY`.
 
 ## 1. Hallazgos

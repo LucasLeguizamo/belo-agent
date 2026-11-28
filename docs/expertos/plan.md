@@ -1,31 +1,31 @@
-# Plan consolidado: de belo simulado a belo real (27-nov-2026)
+# Plan consolidado (actualizado 27-nov-2026)
 
-Fuente: los cuatro reportes de `docs/expertos/`. Los cuatro coinciden en los puntos 1 a 3.
+El producto giró: ya no es "un agente de compras sobre belo" sino una **capa de reglas y control humano agnóstica** entre cualquier agente (Claude, Grok, Gemini, ChatGPT, Instinct…) y la plata en belo. Los agentes se conectan a un MCP propio (`POST /mcp`) y solo pueden proponer y consultar. PRD: #3.
 
-## Bloque A: arreglos sin belo (ya se pueden hacer)
+Los reportes de esta carpeta son el diagnóstico previo; cada uno abre con el estado de sus hallazgos.
 
-1. **Servidor solo en `127.0.0.1`** (`main.rs:152`). Hoy escucha en `0.0.0.0` sin auth: en el wifi de la hackathon cualquiera aprueba compras.
-2. **Soltar el Mutex entre llamadas a Claude** (`main.rs:102`). Sin esto la espera de belo bloquea el panel.
-3. **Aprobar vuelve a evaluar las reglas**: pausa, saldo y vencimiento (`main.rs:109-118`).
-4. **El presupuesto cuenta pendientes y cobros en vuelo** (`policy.rs:38`).
-5. **Rechazar `buyerTotal <= 0` y cantidades truncadas** (`agent.rs:121,140`). Dedupe por `proposal.id`.
-6. **Panel con polling** y cuenta regresiva de 15 min.
+## Bloque A: arreglos sin belo — hecho
 
-## Bloque B: belo real (necesita el login de la persona)
+Servidor en `127.0.0.1`, lock libre durante la red, aprobar re-evalúa reglas, presupuesto cuenta pendientes, montos y cantidades validados, dedupe, panel con polling y cuenta regresiva. PR #1 y #21 (re-aplicación de #2).
 
-7. Un trait `Wallet` async (`balance`, `quote`, `status`) con dos implementaciones: `SimWallet` como fallback y para tests, y `BeloWallet`. Se elige con `BELO_MODE=sim|real`.
-8. Un estado `AwaitingBelo(Quote)`: `spent` sube **solo** cuando la operación queda en Confirmed. Una cotización viva por propuesta. Si vence, se recotiza una vez.
-9. **El modelo nunca ve las tools de Operar.** El servidor cotiza con un destino fijo de config y compara monto + comisión, destino y moneda contra la propuesta antes de mostrar el link.
-10. Cliente MCP: `rmcp` 3.12 (streamable-http + auth, Rust 1.88, reqwest 0.13), con el callback OAuth en el mismo axum.
-11. Pago de la entrada en COP. Demo: una transferencia de ≈1 USDC a un belotag "caja FreeTicket" fijo y después `POST /api/public/orders`. En producción, FreeTicket acepta USDC en belo y concilia.
+## Endurecimiento — PR #22
 
-## Bloqueantes de la persona
+CI (#16), validación de tokens (#12), clave exec si falla la carga (#13), panel con CSP y cookie HttpOnly (#14), topes por agente, rate limit y poda del estado (#11).
 
-- `/.well-known/*` y `/mcp` de belo devuelven **403 de Cloudflare** desde esta red (BOG). Probar en otra red y avisar al equipo de belo.
-- Conectar el MCP con "Operar" tildado y pasar `tools/list` (nombres y esquemas).
-- Un belotag de destino del equipo y el monto de la demo.
-- Preguntar a belo cómo se entera el agente de la confirmación (¿tool de estado o notificación?) y si hay monto mínimo.
+## Bloque B: belo real — PR #23
+
+- Billetera async con belo falso para tests (#7).
+- `BELO_MODE=real`: cliente MCP de belo, OAuth con registro dinámico + PKCE, token cifrado en Upstash (#8).
+- Relee precio y tasa al aprobar (#10).
+- Reconciliación con estado "a revisar" (#9).
+
+## Lo que falta (necesita a la persona)
+
+- Deploy en Vercel + Upstash (#4).
+- Belotag destino y monto de la prueba (#5); prueba manual de ~1 USDC confirmada con el código (cierra #8).
+- Grok: ¿bearer estático u OAuth en el conector? (#15).
+- Smoke e2e con Claude y Grok contra el mismo `/mcp` (#17) y guion de 3 min con plan B (#18).
 
 ## Demo
 
-El guion de 3 minutos y el plan B por paso están en `hackathon-demo-lead.md`. Si hay 403, 429 o falla el login, se usa `BELO_MODE=sim`, y conviene tener grabado un video de respaldo.
+Si hay 403, 429 o falla el login de belo: `BELO_MODE=sim`. Guion en #18 y en `hackathon-demo-lead.md`.

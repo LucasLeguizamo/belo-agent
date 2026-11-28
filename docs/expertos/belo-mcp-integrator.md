@@ -1,5 +1,9 @@
 # belo-mcp-integrator: diagnóstico (27-nov-2026)
 
+> **Reporte histórico.** Las referencias `archivo:línea` son del código del commit [`8a759d7`](https://github.com/LucasLeguizamo/belo-agent/tree/8a759d7), antes de la capa de reglas. Ese código ya no existe así: `src/main.rs` pasó a `src/lib.rs` (router), `src/engine.rs` (núcleo), `src/mcp.rs`, `src/store.rs` y `src/belo_real.rs`. El producto giró a **capa de reglas agnóstica** (MCP propio para cualquier agente), ver PRD #3 y [plan.md](plan.md).
+>
+> Estado: el cobro en dos pasos y asíncrono está en #23 (`Status::Quoting/AwaitingBelo/Review`, `engine::refresh`). El saldo real sale de `belo_get_balances`. Cliente MCP hecho a mano (sin `rmcp`), en `src/belo_real.rs`. Spec real de los tools en [../belo-mcp.md](../belo-mcp.md).
+
 ## 1. Hallazgos
 
 - **El cobro es sincrónico y de un paso; belo real es de dos pasos y asincrónico.** `Wallet::charge` descuenta y devuelve el id de la operación en la misma llamada (`src/belo.rs:17-23`). `execute` cobra y suma `spent_cents` en la misma función (`src/agent.rs:177-197`, suma en `:186`). En belo real hay que pedir una cotización, mandar a la persona al link de aprobación, esperar a que confirme con el código del correo y tratar el vencimiento a los 15 min (`docs/belo-mcp.md:7`). Hoy no existe ningún estado entre "pendiente" y "comprada".
