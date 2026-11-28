@@ -2,7 +2,7 @@
 
 Un agente de IA que compra entradas para eventos con tu plata en Belo, **dentro de las reglas que vos ponés**, te pide permiso cuando una compra es importante y te explica en lenguaje simple qué hizo, por qué y cuánto gastó.
 
-Proyecto open source para el reto de banca agéntica de Belo.
+Proyecto open source para el reto de banca agéntica de Belo. Landing para presentarlo: [`landing/`](landing/README.md).
 
 ## El problema
 
