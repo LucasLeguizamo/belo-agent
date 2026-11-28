@@ -4,7 +4,7 @@ belo-agent es una capa de reglas entre un agente y belo. El agente externo se co
 
 - URL: `https://<tu-proyecto>.vercel.app/mcp` (local: `http://localhost:8787/mcp`)
 - Transporte: Streamable HTTP, sin estado, respuestas JSON (sin SSE). `GET /mcp` da 405.
-- Autenticación: `Authorization: Bearer <token>`. Los tokens se definen en el servidor con `AGENT_TOKENS="Grok:tok1,Claude Desktop:tok2"`. El nombre queda registrado como autor de cada propuesta en el panel.
+- Autenticación: `Authorization: Bearer <token>`. Los tokens se definen en el servidor con `AGENT_TOKENS="Grok:<token>,Claude Desktop:<token>"` (24+ caracteres cada uno, únicos). El nombre queda registrado como autor de cada propuesta en el panel.
 - Herramientas: `ver_reglas`, `buscar_eventos {q?, city?}`, `ver_disponibilidad {slug}`, `proponer_compra {slug, ticket_type_id, qty, reason}`, `estado_compra {id}`.
 
 Generá un token largo por agente (`openssl rand -hex 24`) y revocalo sacándolo de `AGENT_TOKENS`.
@@ -13,7 +13,7 @@ Generá un token largo por agente (`openssl rand -hex 24`) y revocalo sacándolo
 
 ```bash
 URL=https://<tu-proyecto>.vercel.app/mcp
-TOKEN=tok1
+TOKEN=<tu token de agente>
 
 curl -s $URL -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'

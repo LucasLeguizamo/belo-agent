@@ -28,6 +28,47 @@ pub fn parse_tokens(s: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+pub const MIN_TOKEN_LEN: usize = 24;
+
+/// Reglas de los tokens: largos, únicos, ninguno igual al de admin y sin nombres reservados.
+/// Los mensajes nunca incluyen el token.
+pub fn validate_tokens(admin: Option<&str>, agents: &[(String, String)]) -> Result<(), String> {
+    let short = |t: &str| t.chars().count() < MIN_TOKEN_LEN;
+    if admin.is_some_and(short) {
+        return Err(format!(
+            "ADMIN_TOKEN tiene que tener al menos {MIN_TOKEN_LEN} caracteres"
+        ));
+    }
+    for (i, (name, tok)) in agents.iter().enumerate() {
+        if short(tok) {
+            return Err(format!(
+                "El token del agente \"{name}\" tiene que tener al menos {MIN_TOKEN_LEN} caracteres"
+            ));
+        }
+        if [crate::engine::PANEL_AGENT, "Panel"].contains(&name.as_str()) {
+            return Err(format!(
+                "\"{name}\" es un nombre reservado: usá otro en AGENT_TOKENS"
+            ));
+        }
+        if admin.is_some_and(|a| ct_eq(a, tok)) {
+            return Err(format!(
+                "El token del agente \"{name}\" es igual a ADMIN_TOKEN"
+            ));
+        }
+        for (n2, t2) in &agents[..i] {
+            if n2 == name {
+                return Err(format!(
+                    "Nombre de agente repetido en AGENT_TOKENS: \"{name}\""
+                ));
+            }
+            if ct_eq(t2, tok) {
+                return Err(format!("\"{n2}\" y \"{name}\" comparten el mismo token"));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn tools() -> Value {
     json!([
         {"name": "ver_reglas",
@@ -52,7 +93,7 @@ fn tools() -> Value {
             "reason": {"type": "string", "description": "Por qué esta compra, en una frase simple para el usuario"}},
             "required": ["slug", "ticket_type_id", "qty", "reason"], "additionalProperties": false}},
         {"name": "estado_compra",
-         "description": "Estado de una propuesta: pending_human, awaiting_belo, executed, rejected o expired, con la nota final. / Status of a proposal.",
+         "description": "Estado de una propuesta: pending_human, quoting, awaiting_belo, executed, rejected, expired o review (no se sabe si belo cobró: la persona revisa), con la nota final. / Status of a proposal.",
          "inputSchema": {"type": "object", "properties": {
             "id": {"type": "integer", "description": "Número de propuesta que devolvió proponer_compra"}},
             "required": ["id"], "additionalProperties": false}}
@@ -86,7 +127,7 @@ async fn call_tool(c: &Ctx, agent: &str, name: &str, a: &Value) -> Result<String
         }
     };
     match name {
-        "ver_reglas" => Ok(engine::rules(&c.store).await?.to_string()),
+        "ver_reglas" => Ok(engine::rules(c).await?.to_string()),
         "buscar_eventos" => Ok(engine::search_events(http(), &s("q"), &s("city"))
             .await?
             .to_string()),
@@ -97,13 +138,12 @@ async fn call_tool(c: &Ctx, agent: &str, name: &str, a: &Value) -> Result<String
                 return Err("Faltan ticket_type_id o reason".into());
             }
             let reason: String = reason.chars().take(300).collect();
-            let r =
-                engine::propose(&c.store, http(), agent, &slug()?, &tt, &a["qty"], &reason).await?;
+            let r = engine::propose(c, agent, &slug()?, &tt, &a["qty"], &reason).await?;
             Ok(json!({ "resultado": r }).to_string())
         }
         "estado_compra" => {
             let id = a["id"].as_u64().ok_or("id tiene que ser un entero")?;
-            Ok(engine::status(&c.store, id).await?.to_string())
+            Ok(engine::status(c, id, agent).await?.to_string())
         }
         _ => Err(format!("Herramienta desconocida: {name}")),
     }
@@ -122,6 +162,14 @@ pub async fn handle(State(c): State<Ctx>, headers: HeaderMap, body: Bytes) -> Re
         )
             .into_response();
     };
+    if !c
+        .store
+        .rate_ok(&agent, crate::AGENT_RPM)
+        .await
+        .unwrap_or(true)
+    {
+        return crate::too_many(&agent);
+    }
     let msg: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(_) => {
