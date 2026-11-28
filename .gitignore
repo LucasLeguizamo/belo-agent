@@ -1,2 +1,11 @@
 target/
+**/*.rs.bk
 .env
+.env.*
+!.env.example
+*.pem
+*.key
+.DS_Store
+.idea/
+.vscode/
+.claude/settings.local.json
