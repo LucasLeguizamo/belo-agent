@@ -1,5 +1,9 @@
 # Demo lead: diagnóstico para pasar a belo real (27/11)
 
+> **Reporte histórico.** Las referencias `archivo:línea` son del código del commit [`8a759d7`](https://github.com/LucasLeguizamo/belo-agent/tree/8a759d7), antes de la capa de reglas. Ese código ya no existe así: `src/main.rs` pasó a `src/lib.rs` (router), `src/engine.rs` (núcleo), `src/mcp.rs`, `src/store.rs` y `src/belo_real.rs`. El producto giró a **capa de reglas agnóstica** (MCP propio para cualquier agente), ver PRD #3 y [plan.md](plan.md).
+>
+> Estado: el panel se refresca solo (#21), la aprobación pasa en belo con código (#23) y la orden de FreeTicket sigue simulada ("pago real, orden simulada"). El guion nuevo con dos agentes es el issue #18.
+
 ## 1. Hallazgos
 
 - **El momento clave de la demo hoy no existe.** La aprobación es un botón en nuestro panel (`src/main.rs:109-118`, `static/index.html:95`) y el cobro es una resta en memoria (`src/belo.rs:17-23`). Con belo real la aprobación pasa en belo, con el código que llega por correo (`docs/belo-mcp.md:7`). Ese es el momento que el jurado tiene que ver.

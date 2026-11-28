@@ -1,5 +1,18 @@
 # agent-money-safety: diagnóstico antes de conectar belo real (27-nov-2026)
 
+> **Reporte histórico.** Las referencias `archivo:línea` son del código del commit [`8a759d7`](https://github.com/LucasLeguizamo/belo-agent/tree/8a759d7), antes de la capa de reglas. Ese código ya no existe así: `src/main.rs` pasó a `src/lib.rs` (router), `src/engine.rs` (núcleo), `src/mcp.rs`, `src/store.rs` y `src/belo_real.rs`. El producto giró a **capa de reglas agnóstica** (MCP propio para cualquier agente), ver PRD #3 y [plan.md](plan.md).
+>
+> Estado de cada hallazgo:
+> - H1 (0.0.0.0 sin auth): hecho en #1 (solo `127.0.0.1`) y #21 (`ADMIN_TOKEN`, cookie HttpOnly en #22).
+> - H2 (aprobar sin re-evaluar): hecho en #21 (`AppState::approve` re-evalúa pausa, saldo y cantidad) y #23 (relee precio y tasa).
+> - H3 (presupuesto sin pendientes): hecho en #21 (`AppState::inflight`).
+> - H4 (montos ≤ 0, cantidades truncadas): hecho en #21 (`policy::evaluate`, `engine::parse_qty`).
+> - H5 (idempotencia): hecho en #21 (dedupe en `AppState::submit`, clave exec) y #23 (clave por cotización).
+> - H6 (tools de Operar al modelo): por diseño ningún agente ve tools de belo; solo el servidor habla con belo (`src/belo.rs`).
+> - H7 (texto de terceros como `user`): hecho en #21 (el historial solo lleva texto fijo, `lib.rs::decide`).
+> - H8 (tasa simulada): #23 relee la tasa al aprobar y no confirma si belo cotiza otro monto (`BeloWallet::quote`).
+> - H9 (Mutex durante el chat): hecho en #21 (nada de red con el estado tomado).
+
 Solo diagnóstico, sin cambios de código. Ordenado por severidad.
 
 ## 1. Hallazgos
