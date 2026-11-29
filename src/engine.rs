@@ -1971,7 +1971,7 @@ mod tests {
             wallet: Arc::new(AnyWallet::Sim),
             admin_token: None,
             agents: Arc::new(vec![]),
-            on_vercel: false,
+            deployed: false,
         };
         c.store
             .with(|s| {
@@ -2007,7 +2007,7 @@ mod tests {
             ))),
             admin_token: None,
             agents: Arc::new(vec![]),
-            on_vercel: false,
+            deployed: false,
         };
         let bal = c.wallet.balance(&c.store).await.unwrap();
         let (_, q) = c
@@ -2096,7 +2096,7 @@ mod tests {
             wallet: Arc::new(AnyWallet::Fake(BeloWallet::new(f, "USDC", "BELOTAG"))),
             admin_token: None,
             agents: Arc::new(vec![]),
-            on_vercel: false,
+            deployed: false,
         }
     }
 

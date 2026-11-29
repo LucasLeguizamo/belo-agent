@@ -1,4 +1,4 @@
-//! Capa de reglas y control humano entre cualquier agente y belo. Router compartido por el servidor local y Vercel.
+//! Capa de reglas y control humano entre cualquier agente y belo. Router compartido por el servidor local, Render y Vercel.
 pub mod agent;
 pub mod belo;
 pub mod belo_real;
@@ -37,7 +37,12 @@ pub struct Ctx {
     /// Agentes externos (`AGENT_TOKENS`), nombre → token.
     // ponytail: tokens por env; tokens administrados desde el panel u OAuth, después.
     pub agents: Arc<Vec<(String, String)>>,
-    pub on_vercel: bool,
+    pub deployed: bool,
+}
+
+/// Corre en un host público (Vercel o Render), no en `cargo run` local.
+pub fn is_deployed() -> bool {
+    std::env::var_os("VERCEL").is_some() || std::env::var_os("RENDER").is_some()
 }
 
 impl Ctx {
@@ -57,17 +62,17 @@ impl Ctx {
             wallet: Arc::new(wallet),
             admin_token: var("ADMIN_TOKEN"),
             agents: Arc::new(mcp::parse_tokens(&var("AGENT_TOKENS").unwrap_or_default())),
-            on_vercel: std::env::var_os("VERCEL").is_some(),
+            deployed: is_deployed(),
         }
     }
 }
 
-pub const NO_STORE: &str = "Sin Upstash (KV_REST_API_URL/KV_REST_API_TOKEN) el estado no es compartido entre instancias de Vercel: las operaciones con plata están deshabilitadas";
+pub const NO_STORE: &str = "Sin Upstash (KV_REST_API_URL/KV_REST_API_TOKEN) el estado no es compartido entre instancias: las operaciones con plata están deshabilitadas";
 
 impl Ctx {
-    /// En Vercel sin store durable no se opera con plata (estado por instancia = doble gasto / reglas perdidas).
+    /// Desplegado (Vercel/Render) sin store durable no se opera con plata (estado por instancia = doble gasto / reglas perdidas).
     pub fn money_ready(&self) -> bool {
-        !self.on_vercel || self.store.is_durable()
+        !self.deployed || self.store.is_durable()
     }
 }
 
@@ -122,14 +127,14 @@ async fn login(State(c): State<Ctx>, Json(l): Json<LoginIn>) -> Response {
         )
             .into_response();
     }
-    let secure = if c.on_vercel { "; Secure" } else { "" };
+    let secure = if c.deployed { "; Secure" } else { "" };
     let cookie = format!("admin={t}; HttpOnly; SameSite=Strict; Path=/api; Max-Age=43200{secure}");
     (StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)]).into_response()
 }
 
-/// Con token: tiene que coincidir. Sin token: solo se deja pasar en local (127.0.0.1); en Vercel, 503.
+/// Con token: tiene que coincidir. Sin token: solo se deja pasar en local (127.0.0.1); desplegado, 503.
 fn panel_gate(c: &Ctx, h: &HeaderMap) -> Result<(), (StatusCode, &'static str)> {
-    match (&c.admin_token, c.on_vercel) {
+    match (&c.admin_token, c.deployed) {
         (Some(t), _) if admin_given(h).is_some_and(|g| ct_eq(g, t)) => Ok(()),
         (Some(_), _) => Err((
             StatusCode::UNAUTHORIZED,
@@ -137,7 +142,7 @@ fn panel_gate(c: &Ctx, h: &HeaderMap) -> Result<(), (StatusCode, &'static str)> 
         )),
         (None, true) => Err((
             StatusCode::SERVICE_UNAVAILABLE,
-            "Falta configurar ADMIN_TOKEN en Vercel: el panel queda cerrado hasta que lo definas",
+            "Falta configurar ADMIN_TOKEN en el deploy: el panel queda cerrado hasta que lo definas",
         )),
         (None, false) => Ok(()),
     }
@@ -474,13 +479,13 @@ mod tests {
     use axum::http::Request as Req;
     use tower::ServiceExt;
 
-    fn ctx(admin: Option<&str>, on_vercel: bool) -> Ctx {
+    fn ctx(admin: Option<&str>, deployed: bool) -> Ctx {
         Ctx {
             store: Arc::new(Store::mem(AppState::from_env())),
             wallet: Arc::new(belo::AnyWallet::Sim),
             admin_token: admin.map(Into::into),
             agents: Arc::new(mcp::parse_tokens("Grok:tok1,Claude Desktop:tok2")),
-            on_vercel,
+            deployed,
         }
     }
 
@@ -513,7 +518,7 @@ mod tests {
 
     #[tokio::test]
     async fn vercel_without_upstash_refuses_money_operations() {
-        let c = ctx(Some("secreto"), true); // memoria + Vercel
+        let c = ctx(Some("secreto"), true); // memoria + desplegado
         let (code, _, v) = send(&c, "GET", "/api/state", Some("secreto"), Value::Null).await;
         assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
         assert!(v["error"].as_str().unwrap().contains("Upstash"));
@@ -845,7 +850,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn panel_is_closed_on_vercel_without_admin_token() {
+    async fn panel_is_closed_deployed_without_admin_token() {
         let (code, _, v) = send(&ctx(None, true), "GET", "/api/state", None, Value::Null).await;
         assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
         assert!(v["error"].as_str().unwrap().contains("ADMIN_TOKEN"));

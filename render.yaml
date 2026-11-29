@@ -1,0 +1,25 @@
+# Blueprint de Render: New → Blueprint → este repo. Detalle en docs/deploy-render.md.
+services:
+  - type: web
+    name: belo-agent
+    runtime: docker
+    plan: free
+    healthCheckPath: /llms.txt
+    autoDeploy: true
+    envVars:
+      - key: ADMIN_TOKEN
+        generateValue: true
+      - key: BELO_TOKEN_KEY # solo con BELO_MODE=real: openssl rand -base64 32
+        sync: false
+      - key: BELO_MODE
+        value: sim
+      - key: AGENT_TOKENS
+        sync: false
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: KV_REST_API_URL
+        sync: false
+      - key: KV_REST_API_TOKEN
+        sync: false
+      - key: BELO_DESTINATION
+        sync: false
