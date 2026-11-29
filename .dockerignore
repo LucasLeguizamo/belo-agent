@@ -1,0 +1,6 @@
+target
+landing
+.git
+.env
+.env.*
+.vercel

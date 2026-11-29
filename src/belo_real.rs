@@ -32,6 +32,9 @@ pub fn public_url() -> String {
     if let Ok(h) = std::env::var("VERCEL_PROJECT_PRODUCTION_URL") {
         return format!("https://{h}");
     }
+    if let Ok(u) = std::env::var("RENDER_EXTERNAL_URL") {
+        return u.trim_end_matches('/').into();
+    }
     format!(
         "http://localhost:{}",
         std::env::var("PORT").unwrap_or_else(|_| "8787".into())

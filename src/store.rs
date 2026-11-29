@@ -1,4 +1,4 @@
-//! Dónde vive el estado: Upstash Redis por REST (Vercel) o memoria (`cargo run` sin config).
+//! Dónde vive el estado: Upstash Redis por REST (Vercel/Render) o memoria (`cargo run` sin config).
 //! Cada operación es cargar → mutar → guardar, bajo un lock corto en Redis.
 // ponytail: un solo documento de estado (una sola persona); varias cuentas = una clave por usuario.
 use crate::engine::AppState;
@@ -72,7 +72,7 @@ impl Store {
         ) {
             (Some(url), Some(token)) => Store::Redis { url, token },
             _ => {
-                if std::env::var_os("VERCEL").is_some() {
+                if crate::is_deployed() {
                     eprintln!("AVISO: sin Upstash el estado vive en memoria y se pierde entre invocaciones.");
                 }
                 Store::mem(AppState::from_env())
