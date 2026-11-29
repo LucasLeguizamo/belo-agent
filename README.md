@@ -28,6 +28,7 @@ El precio **nunca sale del modelo**: el servidor lo vuelve a leer de FreeTicket 
 | Billetera Belo (saldo USDC, cobro) | **Real con `BELO_MODE=real`** | MCP de belo: cotiza, la persona aprueba en belo y se espera `success`. Con `sim` (default), saldo en memoria. La tasa COP/USD es fija (`COP_PER_USD`, 4000 por defecto). |
 | Saldo de entretenimiento | **Real con `BELO_MODE=real`** | Regla opcional: el presupuesto es un % de lo cobrado en belo en 30 días (depósitos y transferencias recibidas). Con `sim`, ingresos fijos (`SIM_INCOME_USD`, 1000). |
 | Entrada en FreeTicket | **Real con belo real + `FT_API_KEY`** | Cuando belo confirma el pago se registra la venta en FreeTicket (`POST /api/v1/sales`, pagada fuera de la plataforma) y el QR le llega a `FT_BUYER_EMAIL`. Una sola vez por compra. Sin eso, código `FT-SIM-xxxx`. |
+| Conversión ARS ↔ USDC/USDT | **Real con `BELO_MODE=real`** (permiso `swaps:execute`) | `cotizar_conversion` solo cotiza; `proponer_conversion` siempre espera a la persona en el panel, el servidor vuelve a cotizar al aprobar y la confirma en belo. Con `sim`, tasa fija `SIM_ARS_PER_USD` (1200 por defecto). La respuesta de `belo_preview_swap` no se vio contra belo real (ver el PR). |
 | Estado (gastado, pendientes, historial) | **Solo en memoria** | Se pierde al reiniciar. |
 
 Con `BELO_MODE=sim` (default) no se mueve plata de verdad.

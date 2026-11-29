@@ -15,8 +15,9 @@ use std::sync::Arc;
 
 const AUTH: &str = "https://bifrost.belo.app";
 const RESOURCE: &str = "https://b2b.belo.app";
-/// Solo lo necesario: saldo, estado de operaciones y transferir. Nada de pix, swaps ni tarjetas.
-const SCOPES: &str = "offline_access account:read transactions:read transfers:initiate vaults:read";
+/// Solo lo necesario: saldo, estado de operaciones, transferir y convertir. Nada de pix ni tarjetas.
+const SCOPES: &str =
+    "offline_access account:read transactions:read transfers:initiate vaults:read swaps:execute";
 const TOKEN_KEY: &str = "belo-agent:belo:token";
 const CLIENT_KEY: &str = "belo-agent:belo:client";
 

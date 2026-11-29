@@ -5,8 +5,8 @@
 //! decidir (lock) → hablar con belo (sin lock) → aplicar el resultado (lock).
 use crate::agent::cop;
 use crate::belo::{
-    self, cents_to_dec, cop_to_cents, dec_to_cents, Quote, QuoteStatus, SimWallet, WalletError,
-    TTL_SECS,
+    self, cents_to_dec, cop_to_cents, dec_to_cents, norm_currency, show_currency, Quote,
+    QuoteStatus, SimWallet, SwapQuote, WalletError, ARS, TTL_SECS,
 };
 use crate::policy::{self, usd, Decision};
 use crate::{freeticket, http, Ctx};
@@ -61,9 +61,29 @@ impl Status {
     }
 }
 
+/// Qué propone el agente. El estado viejo (sin `kind`) son todo entradas.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    #[default]
+    Entrada,
+    /// Pesos ↔ dólares digitales: la misma plata cambiando de forma, no consume el presupuesto.
+    Conversion,
+}
+
+/// Cuánto puede empeorar lo que se recibe, frente a lo que vio la persona, sin pedir aprobación de nuevo.
+pub const SWAP_MARGIN_BPS: i128 = 100; // 1 %
+
+/// ¿Lo que se recibe ahora es peor que `seen` por más del margen?
+fn worse(seen: i64, now: i64) -> bool {
+    (now as i128) * 10_000 < (seen as i128) * (10_000 - SWAP_MARGIN_BPS)
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Proposal {
     pub id: u64,
+    #[serde(default)]
+    pub kind: Kind,
     pub agent: String,
     pub status: Status,
     pub event_name: String,
@@ -93,6 +113,65 @@ pub struct Proposal {
     /// Id de la venta en FreeTicket (entrada real emitida).
     #[serde(default)]
     pub ft_sale: Option<String>,
+    /// Conversión: monedas de belo (ARGt = pesos), monto que sale (centavos de `swap_from`) y lo que
+    /// vio la persona: cuánto recibe (centavos de `swap_to`), tasa y comisión. `total_cents` queda en 0.
+    #[serde(default)]
+    pub swap_from: String,
+    #[serde(default)]
+    pub swap_to: String,
+    #[serde(default)]
+    pub swap_cents: i64,
+    #[serde(default)]
+    pub swap_get_cents: i64,
+    #[serde(default)]
+    pub swap_rate: String,
+    #[serde(default)]
+    pub swap_fee: String,
+    /// Los mismos montos como string decimal, tal cual los muestra el panel (`swap_get` es aproximado).
+    #[serde(default)]
+    pub swap_amount: String,
+    #[serde(default)]
+    pub swap_get: String,
+    /// Sube con cada cambio de cotización: la aprobación del panel va atada a la versión que vio la persona.
+    #[serde(default)]
+    pub version: u64,
+}
+
+impl Proposal {
+    /// Guarda la cotización vigente de una conversión (y sube la versión).
+    fn set_quote(&mut self, sq: &SwapQuote) {
+        self.swap_get_cents = sq.get_cents;
+        self.swap_get = cents_to_dec(sq.get_cents);
+        self.swap_rate = sq.rate.clone();
+        self.swap_fee = sq.fee.clone();
+        self.expires_at = sq.expires_at;
+        self.version += 1;
+    }
+    /// Qué es, para los mensajes.
+    fn what(&self) -> String {
+        match self.kind {
+            Kind::Entrada => format!(
+                "{} × {} para {}",
+                self.quantity, self.ticket_type, self.event_name
+            ),
+            Kind::Conversion => format!(
+                "convertir {} {} a {}",
+                cents_to_dec(self.swap_cents),
+                show_currency(&self.swap_from),
+                show_currency(&self.swap_to)
+            ),
+        }
+    }
+    fn money(&self) -> String {
+        match self.kind {
+            Kind::Entrada => usd(self.total_cents),
+            Kind::Conversion => format!(
+                "{} {}",
+                cents_to_dec(self.swap_cents),
+                show_currency(&self.swap_from)
+            ),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -261,8 +340,8 @@ impl AppState {
                 (Aw | Rv | Qt, Some(QuoteStatus::Expired)) => self.expire(i),
                 (Aw | Rv | Qt, Some(QuoteStatus::Failed(e))) => {
                     let t = format!(
-                        "belo informó que la operación falló ({e}). No se movió plata: {} × {} para {}.",
-                        p.quantity, p.ticket_type, p.event_name
+                        "belo informó que la operación falló ({e}). No se movió plata: {}.",
+                        p.what()
                     );
                     self.close(i, Status::Rejected, "error", t)
                 }
@@ -282,8 +361,8 @@ impl AppState {
                 // El confirm solo se llama después de guardar el id: sin id, belo nunca recibió el pedido.
                 (Qt, _) if p.quote_id.is_none() && now >= p.expires_at + 60 => {
                     let t = format!(
-                        "No se llegó a pedir el pago en belo: {} × {} para {}. No se movió plata.",
-                        p.quantity, p.ticket_type, p.event_name
+                        "No se llegó a pedir el pago en belo: {}. No se movió plata.",
+                        p.what()
                     );
                     self.close(i, Status::Expired, "vencida", t)
                 }
@@ -300,22 +379,17 @@ impl AppState {
     fn review(&mut self, i: usize, why: String) {
         let p = &self.proposals[i];
         let t = format!(
-            "A REVISAR: {} × {} para {} ({}): {why}. Revisá en la app de belo si hay un movimiento; \
+            "A REVISAR: {} ({}): {why}. Revisá en la app de belo si hay un movimiento; \
              mientras tanto el monto sigue reservado y seguimos consultando.",
-            p.quantity,
-            p.ticket_type,
-            p.event_name,
-            usd(p.total_cents)
+            p.what(),
+            p.money()
         );
         self.close(i, Status::Review, "revisar", t);
     }
 
     fn expire(&mut self, i: usize) {
         let p = &self.proposals[i];
-        let t = format!(
-            "Venció sin confirmarse: {} × {} para {}. No se movió plata.",
-            p.quantity, p.ticket_type, p.event_name
-        );
+        let t = format!("Venció sin confirmarse: {}. No se movió plata.", p.what());
         self.close(i, Status::Expired, "vencida", t);
     }
 
@@ -331,6 +405,16 @@ impl AppState {
     /// `paid` = monto que informó belo; si no lo informó, el que se aprobó.
     fn settle(&mut self, i: usize, paid: Option<i64>) {
         let p = self.proposals[i].clone();
+        if p.kind == Kind::Conversion {
+            // No se suma al gasto: es la misma plata en otra moneda.
+            let t = format!(
+                "Convertí {} {} a {} (≈ {} {}, tasa {}, comisión {}). Por qué: {}. Confirmación {} en belo.",
+                cents_to_dec(p.swap_cents), show_currency(&p.swap_from), show_currency(&p.swap_to),
+                cents_to_dec(p.swap_get_cents), show_currency(&p.swap_to), p.swap_rate, p.swap_fee,
+                p.reason, p.quote_id.as_deref().unwrap_or("?")
+            );
+            return self.close(i, Status::Executed, "conversion", t);
+        }
         let paid = paid.unwrap_or(p.total_cents);
         self.spent_cents += paid;
         let diff = if paid != p.total_cents {
@@ -458,11 +542,9 @@ impl AppState {
                 // El link lo muestra el panel como <a href>: solo https de belo.
                 p.approval_url = url.filter(|u| belo::is_belo_link(u));
                 let t = format!(
-                    "{} × {} para {} ({}): esperando tu confirmación en belo.",
-                    p.quantity,
-                    p.ticket_type,
-                    p.event_name,
-                    usd(p.total_cents)
+                    "{} ({}): esperando tu confirmación en belo.",
+                    p.what(),
+                    p.money()
                 );
                 let agent = p.agent.clone();
                 self.log("esperando", &agent, t);
@@ -483,8 +565,8 @@ impl AppState {
         let i = self.find(id, Status::Review)?;
         let p = &self.proposals[i];
         let t = format!(
-            "Cerraste a mano {} × {} para {}: revisaste en belo que no hubo movimiento. Se libera el monto reservado.",
-            p.quantity, p.ticket_type, p.event_name
+            "Cerraste a mano {}: revisaste en belo que no hubo movimiento. Se libera el monto reservado.",
+            p.what()
         );
         self.close(i, Status::Rejected, "rechazada", t.clone());
         Ok(t)
@@ -500,6 +582,7 @@ impl AppState {
             Status::AwaitingBelo => format!("EN ESPERA DE BELO (propuesta {id}). Dentro de las reglas; falta que el usuario confirme en belo. Consultá el estado con la propuesta {id}."),
             Status::Quoting => format!("COTIZANDO EN BELO (propuesta {id}). Consultá el estado en unos segundos."),
             Status::PendingHuman => format!("PENDIENTE de aprobación humana (propuesta {id}). Motivo: {}", p.why_approval),
+            Status::Executed if p.kind == Kind::Conversion => format!("CONVERTIDA (propuesta {id}): {}", p.note),
             Status::Executed => format!("COMPRADA (propuesta {id}): {}", p.note),
             Status::Rejected => format!("RECHAZADA (propuesta {id}): {}", p.note),
             Status::Expired => format!("VENCIDA (propuesta {id}): {}", p.note),
@@ -545,6 +628,7 @@ impl AppState {
         self.next_id += 1;
         let p = Proposal {
             id: self.next_id,
+            kind: Kind::Entrada,
             agent: agent.into(),
             status: Status::PendingHuman,
             event_name: pr.event_name,
@@ -565,6 +649,15 @@ impl AppState {
             checked_at: 0,
             ft_due: false,
             ft_sale: None,
+            swap_from: String::new(),
+            swap_to: String::new(),
+            swap_cents: 0,
+            swap_get_cents: 0,
+            swap_rate: String::new(),
+            swap_fee: String::new(),
+            swap_amount: String::new(),
+            swap_get: String::new(),
+            version: 0,
         };
         let id = p.id;
         let d = self.evaluate(&p, balance);
@@ -606,6 +699,170 @@ impl AppState {
                 )
             }
         }
+    }
+
+    /// Un agente propone una conversión. SIEMPRE queda pendiente de la persona (nunca la aprueban las
+    /// reglas, sea chica o no) y no toca el presupuesto de entretenimiento; la pausa la rechaza.
+    pub fn submit_swap(
+        &mut self,
+        agent: &str,
+        (from, to, cents): (&str, &str, i64),
+        sq: &SwapQuote,
+        reason: String,
+    ) -> String {
+        let now = belo::now();
+        self.sweep_with(now, &HashMap::new());
+        // Una sola conversión abierta por agente: no se llena el tope de propuestas con montos casi iguales.
+        if let Some(d) = self
+            .proposals
+            .iter()
+            .find(|p| p.status.is_open() && p.agent == agent && p.kind == Kind::Conversion)
+        {
+            return format!(
+                "YA TENÉS la conversión {} abierta en estado {:?}: no se creó otra. Esperá a que la persona la resuelva y consultá con estado_compra.",
+                d.id, d.status
+            );
+        }
+        let open = self
+            .proposals
+            .iter()
+            .filter(|p| p.agent == agent && p.status.is_open())
+            .count();
+        let cap = max_open_per_agent();
+        if open >= cap {
+            return format!("LÍMITE: ya tenés {open} propuestas abiertas (máximo {cap}). No se creó otra. Consultá con estado_compra.");
+        }
+        self.next_id += 1;
+        let id = self.next_id;
+        let i = self.proposals.len();
+        self.proposals.push(Proposal {
+            id,
+            kind: Kind::Conversion,
+            agent: agent.into(),
+            status: Status::PendingHuman,
+            event_name: String::new(),
+            event_slug: String::new(),
+            starts_at: String::new(),
+            ticket_type: String::new(),
+            ticket_type_id: String::new(),
+            quantity: 0,
+            total_cop: 0,
+            total_cents: 0,
+            reason,
+            why_approval: String::new(),
+            note: String::new(),
+            created_at: now,
+            expires_at: sq.expires_at,
+            quote_id: None,
+            approval_url: None,
+            checked_at: 0,
+            ft_due: false,
+            ft_sale: None,
+            swap_from: from.into(),
+            swap_to: to.into(),
+            swap_cents: cents,
+            swap_get_cents: 0,
+            swap_rate: String::new(),
+            swap_fee: String::new(),
+            swap_amount: cents_to_dec(cents),
+            swap_get: String::new(),
+            version: 0,
+        });
+        self.proposals[i].set_quote(sq);
+        let what = self.proposals[i].what();
+        if self.rules.paused {
+            self.close(
+                i,
+                Status::Rejected,
+                "rechazada",
+                format!("No hice la conversión ({what}): el agente está pausado."),
+            );
+            return format!(
+                "RECHAZADA por las reglas del usuario (propuesta {id}): el agente está pausado."
+            );
+        }
+        let why = format!(
+            "Convertir plata siempre lo aprueba una persona: {what}, recibís ≈ {} {} (tasa {}, comisión {}).",
+            cents_to_dec(sq.get_cents), show_currency(to), sq.rate, sq.fee
+        );
+        self.proposals[i].why_approval = why.clone();
+        self.log(
+            "pendiente",
+            agent,
+            format!("Quiero {what}. Necesito tu aprobación: {why}"),
+        );
+        self.result_text(id)
+    }
+
+    pub fn is_swap(&self, id: u64) -> bool {
+        self.proposals
+            .iter()
+            .any(|p| p.id == id && p.kind == Kind::Conversion)
+    }
+
+    /// El humano aprobó la conversión: la pausa es dura. Devuelve el id a ejecutar.
+    pub fn approve_swap(
+        &mut self,
+        id: u64,
+        version: Option<u64>,
+    ) -> Result<(String, Option<u64>), String> {
+        self.sweep();
+        let i = self.find(id, Status::PendingHuman)?;
+        if version != Some(self.proposals[i].version) {
+            return Err("La cotización cambió desde que la viste: mirá la nueva y aprobá de nuevo. No se convirtió nada.".into());
+        }
+        if self.rules.paused {
+            let t = "La aprobaste, pero el agente está pausado: no se convirtió nada.".to_string();
+            self.close(i, Status::Rejected, "rechazada", t.clone());
+            return Ok((t, None));
+        }
+        self.proposals[i].status = Status::Quoting;
+        self.proposals[i].expires_at = belo::now() + TTL_SECS;
+        Ok((
+            format!("Aprobaste la propuesta {id}: se está cotizando en belo."),
+            Some(id),
+        ))
+    }
+
+    /// (de, a, monto) de una conversión que se está cotizando.
+    pub fn swap_args(&self, id: u64) -> Result<(String, String, i64), String> {
+        let p = &self.proposals[self.find(id, Status::Quoting)?];
+        Ok((p.swap_from.clone(), p.swap_to.clone(), p.swap_cents))
+    }
+
+    /// Cotización nueva tras aprobar. Si lo que se recibe empeoró más del margen, NO se confirma: vuelve a
+    /// pendiente con lo nuevo para que la persona decida (Err con `true`). Si no, se guarda el id (Ok).
+    pub fn attach_swap_preview(
+        &mut self,
+        id: u64,
+        sq: &SwapQuote,
+    ) -> Result<String, (String, bool)> {
+        let Ok(i) = self.find(id, Status::Quoting) else {
+            return Err((self.result_text(id), false));
+        };
+        if self.rules.paused {
+            let t = "El agente se pausó mientras se cotizaba: no se convirtió nada.".to_string();
+            self.close(i, Status::Rejected, "rechazada", t);
+            return Err((self.result_text(id), false));
+        }
+        let p = &mut self.proposals[i];
+        if worse(p.swap_get_cents, sq.get_cents) {
+            let to = show_currency(&p.swap_to).to_string();
+            let why = format!(
+                "La cotización empeoró: antes recibías ≈ {} {to} (tasa {}), ahora ≈ {} {to} (tasa {}). No convertí nada: aprobá de nuevo si te sirve.",
+                cents_to_dec(p.swap_get_cents), p.swap_rate, cents_to_dec(sq.get_cents), sq.rate
+            );
+            p.set_quote(sq);
+            p.status = Status::PendingHuman;
+            p.why_approval = why.clone();
+            let agent = p.agent.clone();
+            self.log("pendiente", &agent, why);
+            return Err((self.result_text(id), true));
+        }
+        // Lo que se confirma es esta cotización: panel y nota usan estos valores.
+        p.set_quote(sq);
+        p.quote_id = Some(sq.id.clone());
+        Ok(sq.id.clone())
     }
 
     /// (slug, localidad, cantidad) de una propuesta pendiente, para releer el precio antes de aprobar.
@@ -653,10 +910,7 @@ impl AppState {
         self.sweep();
         let i = self.find(id, Status::PendingHuman)?;
         let p = &self.proposals[i];
-        let t = format!(
-            "Rechazaste la compra de {} × {} para {}. No se movió plata.",
-            p.quantity, p.ticket_type, p.event_name
-        );
+        let t = format!("Rechazaste: {}. No se movió plata.", p.what());
         self.close(i, Status::Rejected, "rechazada", t.clone());
         Ok(t)
     }
@@ -703,11 +957,21 @@ impl AppState {
             .iter()
             .find(|p| p.id == id && p.agent == agent)
             .map(|p| {
-                json!({
+                let mut v = json!({
                     "id": p.id, "agent": p.agent, "status": p.status, "note": p.note,
                     "total_usd": usd(p.total_cents), "expires_at": p.expires_at,
                     "approval_url": p.approval_url,
-                })
+                });
+                if p.kind == Kind::Conversion {
+                    v["total_usd"] = Value::Null; // no gasta presupuesto
+                    v["tipo"] = "conversion".into();
+                    v["de"] = show_currency(&p.swap_from).into();
+                    v["a"] = show_currency(&p.swap_to).into();
+                    v["sale"] = cents_to_dec(p.swap_cents).into();
+                    v["recibe_aprox"] = cents_to_dec(p.swap_get_cents).into();
+                    v["tasa"] = p.swap_rate.clone().into();
+                }
+                v
             })
     }
 
@@ -905,6 +1169,125 @@ pub async fn quote_step(c: &Ctx, id: u64) -> Result<String, String> {
     c.store.with(|s| s.attach_quote(id, r)).await
 }
 
+/// `de`, `a`, `monto` del MCP → (moneda de belo de, moneda de belo a, centavos de `de`).
+/// Solo pesos ↔ USDC/USDT: nunca pesos↔pesos ni dólar↔dólar.
+pub fn swap_args(a: &Value) -> Result<(&'static str, &'static str, i64), String> {
+    let cur = |k: &str| {
+        a[k].as_str()
+            .and_then(norm_currency)
+            .ok_or_else(|| format!("{k} tiene que ser ARS, USDC o USDT"))
+    };
+    let (from, to) = (cur("de")?, cur("a")?);
+    if (from == ARS) == (to == ARS) {
+        return Err("La conversión es entre ARS y USDC/USDT (en un sentido o en el otro)".into());
+    }
+    let cents = money_arg(a, "monto", None)?;
+    if cents == 0 {
+        return Err("monto tiene que ser mayor a 0".into());
+    }
+    Ok((from, to, cents))
+}
+
+/// Tope por propuesta, en dólares: `SWAP_MAX_USD` (500 por defecto).
+fn swap_cap_cents() -> i64 {
+    std::env::var("SWAP_MAX_USD")
+        .ok()
+        .and_then(|v| dec_to_cents(&v, false))
+        .filter(|c| *c > 0)
+        .unwrap_or(50_000)
+}
+
+/// Solo cotiza (no debita nada): cuánto sale, cuánto recibe, tasa, comisión, vencimiento y débitos.
+pub async fn quote_swap(c: &Ctx, a: &Value) -> Result<Value, String> {
+    let (from, to, cents) = swap_args(a)?;
+    let q = c
+        .wallet
+        .swap_preview(&c.store, from, to, cents, false)
+        .await
+        .map_err(|e| e.to_string())?;
+    let debits: Vec<Value> = q
+        .debits
+        .iter()
+        .map(|(m, c)| json!({"moneda": show_currency(m), "monto": cents_to_dec(*c)}))
+        .collect();
+    Ok(json!({
+        "de": show_currency(from), "a": show_currency(to),
+        "sale": cents_to_dec(q.pay_cents), "recibe": cents_to_dec(q.get_cents),
+        "tasa": q.rate, "comision": q.fee, "vence": belo::iso_utc(q.expires_at), "debits": debits,
+        "nota": "Solo cotización: no se movió plata. Lo que recibís es aproximado (se trunca hacia abajo a 2 decimales). Para convertir usá proponer_conversion: la persona aprueba en el panel y después en la app de belo.",
+    }))
+}
+
+/// El agente propone una conversión: se cotiza (lo que ve la persona) y queda pendiente de su aprobación.
+pub async fn propose_swap(c: &Ctx, agent: &str, a: &Value, reason: &str) -> Result<String, String> {
+    let (from, to, cents) = swap_args(a)?;
+    refresh(c).await;
+    if let Some(bal) = c
+        .wallet
+        .balance_of(&c.store, from)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        if cents > bal {
+            return Err(format!(
+                "Saldo insuficiente en {}: querés convertir {} y hay {}.",
+                show_currency(from),
+                cents_to_dec(cents),
+                cents_to_dec(bal)
+            ));
+        }
+    }
+    let sq = c
+        .wallet
+        .swap_preview(&c.store, from, to, cents, false)
+        .await
+        .map_err(|e| e.to_string())?;
+    // Tope por propuesta, en dólares: lo que se recibe si se pagan pesos, lo que se paga si se pagan dólares.
+    let usd_eq = if from == ARS {
+        sq.get_cents
+    } else {
+        sq.pay_cents
+    };
+    if usd_eq > swap_cap_cents() {
+        return Err(format!(
+            "LÍMITE: la conversión pasa el tope de {} por propuesta. Probá con menos.",
+            usd(swap_cap_cents())
+        ));
+    }
+    c.store
+        .with(|s| s.submit_swap(agent, (from, to, cents), &sq, reason.to_string()))
+        .await
+}
+
+/// Aprobada la conversión: se cotiza de nuevo y recién ahí se confirma, una sola vez por propuesta
+/// (clave exec). Si lo que se recibe empeoró más del margen frente a lo que vio la persona, no se confirma.
+async fn swap_step(c: &Ctx, id: u64) -> Result<String, String> {
+    let key = format!("swap:{id}");
+    if !c.store.claim_exec(&key).await? {
+        return Ok(format!("La propuesta {id} ya se está ejecutando en belo."));
+    }
+    let (from, to, cents) = c.store.with(|s| s.swap_args(id)).await??;
+    let sq = match c
+        .wallet
+        .swap_preview(&c.store, &from, &to, cents, true)
+        .await
+    {
+        Ok(q) => q,
+        Err(e) => {
+            let r = c.store.with(|s| s.attach_preview(id, Err(e))).await?;
+            return Ok(r.unwrap_or_else(|t| t));
+        }
+    };
+    if let Err((text, again)) = c.store.with(|s| s.attach_swap_preview(id, &sq)).await? {
+        if again {
+            c.store.release_exec(&key).await; // no se confirmó nada: se puede aprobar de nuevo
+        }
+        return Ok(text);
+    }
+    let r = c.wallet.swap_confirm(&sq.id).await;
+    c.store.with(|s| s.attach_quote(id, r)).await
+}
+
 /// Punto de entrada común (chat del panel o MCP): el precio sale del servidor, después las reglas.
 pub async fn propose(
     c: &Ctx,
@@ -936,9 +1319,16 @@ pub async fn propose(
 }
 
 /// Aprobación del panel: relee precio y tasa, re-evalúa las reglas y recién ahí cotiza en belo.
-pub async fn approve(c: &Ctx, id: u64) -> Result<String, String> {
+/// `version`: la cotización que vio la persona (solo conversiones; las entradas se releen por precio).
+pub async fn approve(c: &Ctx, id: u64, version: Option<u64>) -> Result<String, String> {
     refresh(c).await;
     refresh_income(c).await;
+    if c.store.with(|s| s.is_swap(id)).await? {
+        return match c.store.with(|s| s.approve_swap(id, version)).await?? {
+            (_, Some(id)) => swap_step(c, id).await,
+            (text, None) => Ok(text),
+        };
+    }
     let (slug, tt, qty) = c.store.with(|s| s.pending_item(id)).await??;
     let rate = c.store.with(|s| s.cop_per_usd).await?;
     let fresh = price(http(), rate, &slug, &tt, qty).await.map_err(|e| {
@@ -1840,6 +2230,384 @@ mod tests {
             assert!(e.is_err(), "{e:?}");
         }
         assert_eq!(calls(c), 0);
+    }
+
+    fn n_calls(c: &Ctx, tool: &str) -> usize {
+        match &*c.wallet {
+            AnyWallet::Fake(f) => f
+                .api
+                .s
+                .lock()
+                .unwrap()
+                .calls
+                .iter()
+                .filter(|t| *t == tool)
+                .count(),
+            _ => 0,
+        }
+    }
+
+    fn conv(de: &str, a: &str, monto: &str) -> Value {
+        json!({"de": de, "a": a, "monto": monto})
+    }
+
+    #[tokio::test]
+    async fn quote_swap_never_confirms_and_rejects_bad_pairs() {
+        let c = fake_ctx(None);
+        let r = quote_swap(&c, &conv("ARS", "USDC", "5000.00"))
+            .await
+            .unwrap();
+        assert_eq!(
+            (r["sale"].as_str(), r["recibe"].as_str()),
+            (Some("5000.00"), Some("5.00"))
+        );
+        assert_eq!(r["debits"][0]["moneda"], "ARS");
+        let r = quote_swap(&c, &conv("usdt", "ars", "2.00")).await.unwrap();
+        assert_eq!(r["recibe"], "2000.00");
+        assert_eq!(n_calls(&c, "belo_preview_swap"), 2);
+        assert_eq!(n_calls(&c, "belo_confirm_swap"), 0);
+        assert!(c.store.with(|s| s.proposals.is_empty()).await.unwrap());
+        for a in [
+            conv("ARS", "ARS", "1.00"),
+            conv("USDC", "USDT", "1.00"),
+            conv("ARS", "BTC", "1.00"),
+            conv("ARS", "USDC", "0.00"),
+            conv("ARS", "USDC", "1.005"),
+            json!({"de": "ARS", "a": "USDC", "monto": 5}),
+        ] {
+            assert!(quote_swap(&c, &a).await.is_err(), "{a}");
+        }
+        assert_eq!(
+            n_calls(&c, "belo_preview_swap"),
+            2,
+            "lo inválido no llega a belo"
+        );
+    }
+
+    #[tokio::test]
+    async fn swap_proposal_is_always_human_even_if_tiny_and_never_spends_budget() {
+        let c = fake_ctx(None);
+        c.store
+            .with(|s| s.rules.auto_approve_max_cents = 1_000_000)
+            .await
+            .unwrap();
+        let r = propose_swap(&c, "Grok", &conv("ARS", "USDC", "1000.00"), "ahorro")
+            .await
+            .unwrap();
+        assert!(r.starts_with("PENDIENTE"), "{r}");
+        assert_eq!(n_calls(&c, "belo_confirm_swap"), 0);
+        let again = propose_swap(&c, "Grok", &conv("ARS", "USDC", "1000.00"), "ahorro")
+            .await
+            .unwrap();
+        assert!(again.starts_with("YA TENÉS"), "{again}");
+        let (st, total, inflight) = c
+            .store
+            .with(|s| {
+                (
+                    s.proposals[0].status,
+                    s.proposals[0].total_cents,
+                    s.inflight(None),
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!((st, total, inflight), (Status::PendingHuman, 0, (0, 0)));
+        // la pausa la rechaza
+        c.store.with(|s| s.rules.paused = true).await.unwrap();
+        let r = propose_swap(&c, "Otro", &conv("USDC", "ARS", "1.00"), "x")
+            .await
+            .unwrap();
+        assert!(r.starts_with("RECHAZADA"), "{r}");
+        // y pausar después de proponer también frena la aprobación
+        c.store.with(|s| s.reject(2).ok()).await.unwrap();
+        let r = super::approve(&c, 1, Some(1)).await.unwrap();
+        assert!(r.contains("pausado"), "{r}");
+        assert_eq!(n_calls(&c, "belo_confirm_swap"), 0);
+    }
+
+    #[tokio::test]
+    async fn approving_a_swap_requotes_and_confirms_once() {
+        let c = fake_ctx(None);
+        propose_swap(&c, "Grok", &conv("ARS", "USDC", "5000.00"), "x")
+            .await
+            .unwrap();
+        let r = super::approve(&c, 1, Some(1)).await.unwrap();
+        assert!(r.starts_with("EN ESPERA"), "{r}");
+        // una segunda aprobación (doble clic) y refrescos no confirman otra vez
+        assert!(super::approve(&c, 1, Some(1)).await.is_err());
+        assert!(swap_step(&c, 1)
+            .await
+            .unwrap()
+            .contains("ya se está ejecutando"));
+        refresh(&c).await;
+        refresh(&c).await;
+        assert_eq!(
+            n_calls(&c, "belo_preview_swap"),
+            2,
+            "una al proponer y otra al aprobar"
+        );
+        assert_eq!(n_calls(&c, "belo_confirm_swap"), 1);
+        let qid = c
+            .store
+            .with(|s| s.proposals[0].quote_id.clone().unwrap())
+            .await
+            .unwrap();
+        let AnyWallet::Fake(f) = &*c.wallet else {
+            unreachable!()
+        };
+        f.api.set(&qid, "success", Some("approved"));
+        c.store
+            .with(|s| s.proposals[0].checked_at = 0) // pasaron más de 5 s
+            .await
+            .unwrap();
+        refresh(&c).await;
+        refresh(&c).await;
+        let (st, spent) = c
+            .store
+            .with(|s| (s.proposals[0].status, s.spent_cents))
+            .await
+            .unwrap();
+        assert_eq!((st, spent), (Status::Executed, 0), "convertir no es gastar");
+        assert!(c
+            .store
+            .with(|s| s.proposals[0].note.clone())
+            .await
+            .unwrap()
+            .contains("Convertí 5000.00 ARS a USDC"));
+    }
+
+    #[tokio::test]
+    async fn worse_requote_beyond_margin_asks_again_without_confirming() {
+        let c = fake_ctx(None);
+        let AnyWallet::Fake(f) = &*c.wallet else {
+            unreachable!()
+        };
+        propose_swap(&c, "Grok", &conv("ARS", "USDC", "500.00"), "x")
+            .await
+            .unwrap(); // recibe 0.50 USDC
+        let seen = c
+            .store
+            .with(|s| s.proposals[0].swap_get_cents)
+            .await
+            .unwrap();
+        assert_eq!(seen, 50);
+        // un centavo menos de 0.50 ya es más del 1 %: no se confirma y vuelve a pedir aprobación
+        f.api.s.lock().unwrap().swap_get = Some("0.49".into());
+        let r = super::approve(&c, 1, Some(1)).await.unwrap();
+        assert!(r.starts_with("PENDIENTE") && r.contains("empeoró"), "{r}");
+        assert_eq!(n_calls(&c, "belo_confirm_swap"), 0);
+        assert_eq!(
+            c.store
+                .with(|s| s.proposals[0].swap_get_cents)
+                .await
+                .unwrap(),
+            49
+        );
+        // otra pestaña o un reintento con la versión vieja: 409, no confirma lo que no vio
+        let e = super::approve(&c, 1, Some(1)).await.unwrap_err();
+        assert!(e.contains("cotización cambió"), "{e}");
+        assert!(super::approve(&c, 1, None).await.is_err());
+        assert_eq!(n_calls(&c, "belo_confirm_swap"), 0);
+        // la nueva cotización es la que vio ahora: aprobar de nuevo con la versión nueva sí confirma
+        let r = super::approve(&c, 1, Some(2)).await.unwrap();
+        assert!(r.starts_with("EN ESPERA"), "{r}");
+        assert_eq!(n_calls(&c, "belo_confirm_swap"), 1);
+    }
+
+    #[test]
+    fn swap_margin_is_one_percent() {
+        assert!(!worse(10_000, 9_900) && worse(10_000, 9_899));
+        assert!(!worse(10_000, 12_000));
+    }
+
+    #[test]
+    fn old_state_without_kind_still_deserializes() {
+        let mut s = state();
+        submit(&mut s, "Grok", priced(2_000));
+        let mut v = serde_json::to_value(&s).unwrap();
+        let p = v["proposals"][0].as_object_mut().unwrap();
+        for k in [
+            "kind",
+            "swap_from",
+            "swap_to",
+            "swap_cents",
+            "swap_get_cents",
+            "swap_rate",
+            "swap_fee",
+        ] {
+            p.remove(k);
+        }
+        let back: AppState = serde_json::from_value(v).unwrap();
+        assert_eq!(back.proposals[0].kind, Kind::Entrada);
+        assert_eq!(back.proposals[0].swap_cents, 0);
+        assert!(back.proposals[0].what().contains("× General"));
+    }
+
+    #[tokio::test]
+    async fn confirmed_requote_values_reach_the_note_and_the_card() {
+        let c = fake_ctx(None);
+        let AnyWallet::Fake(f) = &*c.wallet else {
+            unreachable!()
+        };
+        propose_swap(&c, "Grok", &conv("ARS", "USDC", "5000.00"), "x")
+            .await
+            .unwrap(); // vio 5.00
+        f.api.s.lock().unwrap().swap_get = Some("5.10".into()); // mejoró
+        super::approve(&c, 1, Some(1)).await.unwrap();
+        let (get, shown) = c
+            .store
+            .with(|s| {
+                (
+                    s.proposals[0].swap_get_cents,
+                    s.proposals[0].swap_get.clone(),
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!((get, shown.as_str()), (510, "5.10"));
+        let qid = c
+            .store
+            .with(|s| s.proposals[0].quote_id.clone().unwrap())
+            .await
+            .unwrap();
+        f.api.set(&qid, "success", Some("approved"));
+        refresh(&c).await;
+        let note = c.store.with(|s| s.proposals[0].note.clone()).await.unwrap();
+        assert!(note.contains("≈ 5.10 USDC"), "{note}");
+    }
+
+    #[tokio::test]
+    async fn incomplete_swap_quotes_fail_closed() {
+        for k in ["debits", "expiresAt", "fee", "exchangeRate", "credits"] {
+            let c = fake_ctx(None);
+            let AnyWallet::Fake(f) = &*c.wallet else {
+                unreachable!()
+            };
+            f.api.s.lock().unwrap().swap_drop = Some(k.into());
+            let e = quote_swap(&c, &conv("ARS", "USDC", "5000.00"))
+                .await
+                .unwrap_err();
+            assert!(e.contains("no se confirmó"), "{k}: {e}");
+            assert!(
+                propose_swap(&c, "Grok", &conv("ARS", "USDC", "5000.00"), "x")
+                    .await
+                    .is_err()
+            );
+            assert!(c.store.with(|s| s.proposals.is_empty()).await.unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn received_amount_is_truncated_not_rejected() {
+        let c = fake_ctx(None);
+        let AnyWallet::Fake(f) = &*c.wallet else {
+            unreachable!()
+        };
+        f.api.s.lock().unwrap().swap_get = Some("5.129999".into());
+        let r = quote_swap(&c, &conv("ARS", "USDC", "5000.00"))
+            .await
+            .unwrap();
+        assert_eq!(r["recibe"], "5.12");
+        assert!(r["nota"].as_str().unwrap().contains("aproximado"));
+    }
+
+    #[tokio::test]
+    async fn swap_has_amount_cap_balance_check_and_one_open_per_agent() {
+        let c = fake_ctx(None);
+        // tope: 600000 ARS = 600 USD > 500
+        let e = propose_swap(&c, "Grok", &conv("ARS", "USDC", "600000.00"), "x")
+            .await
+            .unwrap_err();
+        assert!(e.starts_with("LÍMITE"), "{e}");
+        // saldo: el falso tiene 150 USDC
+        let e = propose_swap(&c, "Grok", &conv("USDC", "ARS", "200.00"), "x")
+            .await
+            .unwrap_err();
+        assert!(e.contains("Saldo insuficiente en USDC"), "{e}");
+        assert!(c.store.with(|s| s.proposals.is_empty()).await.unwrap());
+        // una sola abierta por agente, aunque el monto cambie por un centavo
+        propose_swap(&c, "Grok", &conv("ARS", "USDC", "5000.00"), "x")
+            .await
+            .unwrap();
+        let r = propose_swap(&c, "Grok", &conv("ARS", "USDC", "5000.01"), "x")
+            .await
+            .unwrap();
+        assert!(r.starts_with("YA TENÉS"), "{r}");
+        assert_eq!(c.store.with(|s| s.proposals.len()).await.unwrap(), 1);
+    }
+
+    #[test]
+    fn pause_between_approval_and_confirm_stops_the_swap() {
+        let mut s = state();
+        let sq = belo::fixed_swap("Q".into(), ARS, 500_000, 1_200);
+        s.submit_swap("Grok", (ARS, "USDC", 500_000), &sq, "x".into());
+        s.approve_swap(1, Some(1)).unwrap();
+        s.rules.paused = true; // la persona pausa mientras se cotiza
+        let (text, again) = s.attach_swap_preview(1, &sq).unwrap_err();
+        assert!(text.starts_with("RECHAZADA") && !again, "{text}");
+        assert!(s.proposals[0].quote_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn missing_swap_permission_says_to_reconnect() {
+        let c = fake_ctx(None);
+        let AnyWallet::Fake(f) = &*c.wallet else {
+            unreachable!()
+        };
+        f.api
+            .s
+            .lock()
+            .unwrap()
+            .fail
+            .insert("belo_preview_swap".into(), WalletError::NoPermission);
+        let e = propose_swap(&c, "Grok", &conv("ARS", "USDC", "5000.00"), "x")
+            .await
+            .unwrap_err();
+        assert!(e.contains("reconectá belo desde el panel"), "{e}");
+        // y si falta recién al aprobar: la propuesta se rechaza con el mismo aviso, también en el log
+        propose_swap(&c, "Grok", &conv("ARS", "USDC", "5000.00"), "x")
+            .await
+            .unwrap();
+        f.api
+            .s
+            .lock()
+            .unwrap()
+            .fail
+            .insert("belo_preview_swap".into(), WalletError::NoPermission);
+        let r = super::approve(&c, 1, Some(1)).await.unwrap();
+        assert!(
+            r.starts_with("RECHAZADA") && r.contains("reconectá belo desde el panel"),
+            "{r}"
+        );
+        let log = c
+            .store
+            .with(|s| s.log.last().unwrap().text.clone())
+            .await
+            .unwrap();
+        assert!(log.contains("reconectá belo"), "{log}");
+        assert_eq!(n_calls(&c, "belo_confirm_swap"), 0);
+    }
+
+    #[tokio::test]
+    async fn swap_works_in_sim_without_touching_the_usdc_balance() {
+        let c = sim_ctx();
+        let r = propose_swap(&c, "Grok", &conv("ARS", "USDC", "12000.00"), "x")
+            .await
+            .unwrap();
+        assert!(r.contains("10.00 USDC"), "{r}"); // 1200 ARS por USD por defecto
+        assert!(super::approve(&c, 1, Some(1))
+            .await
+            .unwrap()
+            .starts_with("EN ESPERA"));
+        let spent = c
+            .store
+            .with(|s| {
+                s.confirm(1).unwrap();
+                (s.proposals[0].status, s.spent_cents, s.wallet.balance())
+            })
+            .await
+            .unwrap();
+        assert_eq!(spent, (Status::Executed, 0, 15_000));
     }
 
     #[tokio::test]
